@@ -1,0 +1,1 @@
+{ "name": "quiet-footer", "version": "0.1.0", "description": "Hides the shift+tab and esc-to-interrupt hints under the prompt" }

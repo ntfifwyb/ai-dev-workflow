@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""autopilot: work through the picked repos' handoffs unattended, one fresh headless session
+after another (what /clear + "continue" does by hand), and run the job queue. On a dedicated
+machine it is a service (autopilot enable): it starts at boot and never ends on its own; with
+nothing to do it waits for work.
+
+Each session runs, in the repo:
+  CLAUDE_AUTOPILOT=1 claude -p continue --permission-mode auto --output-format stream-json --verbose
+    --model sonnet
+The model is AUTOPILOT_MODEL (sonnet; "" for Claude Code's default), or the handoff's own
+"Model: <name>" line, for a task that needs a stronger one. A resumed session keeps its model.
+The handoff hook (bin/handoff) tells it to follow the saved handoff without asking and to save
+the next one, taken from the later file.
+
+The picked repos (picked.json, cleared when a run ends: pick again before each start) are changed at any time, on
+the screen (a) or with pick/unpick, and the run takes the change before its next session: a
+newly picked repo is worked on without restarting anything; an unpicked one stops after its
+session. Picked repos take turns, one session each, like a merge queue: first a session the plan
+limit cut off, then a repo with a night task to resume (its jobs ready or failed: a PR to merge
+or fix), then a new task; within each, the repo whose last turn is oldest, then pick order. A
+repo with an open PR still waiting on its checks (a night task naming a pending local-ci job)
+takes no new task until it merges. A repo stops when it has nothing left (no
+handoff, no untagged later tasks and no ready night tasks: those whose jobs are all done, or one failed; a
+later task tagged "[needs <what>]" waits for the owner), a Blocked: line (a question for the
+owner), a session that changed none of those files and moved no git ref (the reason shown is the
+'Blocked:' line its reply ended with, when it has one; with no handoff and untagged later tasks
+left, that claim is checked first: one more session, on AUTOPILOT_CHALLENGE_MODEL (opus), is sent
+those tasks by name, and only if it too does nothing does the repo stop), or
+AUTOPILOT_STALE_SESSIONS (3) sessions in a row that moved none of the repo's git refs (no commit,
+branch, push or tag: a task the sessions are stuck on, however they reword the handoff). A
+stopped repo is taken again once its handoff, later or night tasks change (a synced handoff, a
+job that finished), or when it is picked again.
+
+Jobs (bin/jobs.py): bash scripts sessions queue with `autopilot add` for work that needs the
+machine to itself (measurements, long builds, VM runs), and a PR's checks under autopilot
+(local-ci push). The run executes every pending job, of any repo, picked or not, the local-ci
+ones first, then oldest first: before each session (so a parked task whose jobs just
+finished is taken next), while it waits for a plan limit, and while it waits for work (within
+AUTOPILOT_IDLE_POLL seconds, 10). Each runs under machine-guard. A --timing job also waits for no
+cargo/rustc/local-ci outside it, and is redone if one starts.
+
+Plan limits, read from each session's stream (rate_limit_event):
+  - before a session, if the 5-hour window is at 90% or more, wait until it resets;
+  - a running session that takes the 5-hour window to 90% is paused (stopped as soon as its
+    stream reports it, so it overshoots by at most one reply) and resumed (--resume <id>)
+    after the reset, leaving the rest of the window for an attended session;
+  - a session cut off by the limit is resumed (--resume <id>) after the reset;
+  - the weekly window at 90% or more: no session until the week resets (jobs still run);
+    reached during a session, that session finishes first; while it waits, a one-word haiku
+    call every AUTOPILOT_LIMIT_PROBE seconds reads the plan again, so a reset made early goes on;
+  - the week is paced: each day (counted back from the week's reset) may use what's left of the
+    week below 90%, from where that day began, divided by the days left, today included; over
+    it, no session until the next day (jobs still run). Unused share carries over, as the next
+    day divides what's left. The day's base is kept in week.json, so a restart doesn't reset it.
+A refused login (expired, or a bad token) stops no repo: the owner gets one alert with the error,
+jobs go on, and sessions do once a probe every AUTOPILOT_LOGIN_PROBE seconds gets through.
+Sessions and jobs can't use sudo (the unit's NoNewPrivileges).
+The run stops (and the service stays stopped until `autopilot start` or the next boot) when
+`machine-guard check` reports a low disk or an unacknowledged crash, or on `autopilot stop`.
+A crash (the run killed, or the machine restarting) restarts it a minute later, as either unit
+(enabled or transient) has Restart=on-failure; after a reboot, `autopilot start` does. A run
+that finds the last one ended without stopping (status.json with no end) first runs git fsck in
+each repo that run was using (its picks, kept through a crash, and its running job's repo): a
+repo that fails gets no session or job this run; it lists each repo's leftover worktrees, and
+that repo's first session is told to look at them. heartbeat.json is rewritten every
+AUTOPILOT_HEARTBEAT seconds (15) while a run lives: the screen shows "alive", or "stale" when it
+is over a minute old (the run hung or frozen), and a run that crashed shows as such.
+A repo leaving the run (any stop but unpicking) sends a digest email (msmtp -t to EMAIL_TO:
+sessions with their total time and cost, what changed, one sentence on the run, the logs; the two
+written by one AUTOPILOT_SUMMARY_MODEL call, haiku, with git and the last reply as fallback)
+and then a Telegram message, "<repo>: <status>" (done, blocked, waiting on you, stopped; the
+why is in the digest) and "digest in email" below; a machine-guard stop and a restart after a
+crash send an email with the why (and the recovery's git fsck lines), then "run stopped" or
+"restarted after a crash" on Telegram. Settings in ~/.config/autopilot/
+notify.env (AUTOPILOT_NOTIFY): TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, EMAIL_TO, MSMTP (the
+command, msmtp); read at each send; a channel not set up is skipped, a failure only logged.
+The wording is set there too: each is a template where {name} is a field and \\n a new line; a
+line whose fields all come out empty is left out; unset, today's wording (shown) is used.
+  The digest (fields: repo, reason: the why, status: done, blocked..., sessions, changed,
+  summary, logs):
+    EMAIL_SUBJECT={repo}: {reason}
+    EMAIL_BODY={sessions}\\n\\nWhat changed: {changed}\\n\\nIn short: {summary}\\n\\nLogs: {logs}
+    TELEGRAM_TEXT={repo}: {status}
+  A stop or restart of the run (fields: event: the short line, what: with the why, details:
+  the git fsck lines, logs):
+    ALERT_SUBJECT={what}
+    ALERT_BODY={what}\\n\\n{details}\\n\\nLogs: {logs}
+    ALERT_TELEGRAM={event}
+  The Telegram line once the email went (field: text, that line):
+    TELEGRAM_EMAILED={text}\\n\\ndigest in email
+It runs under systemd-inhibit (when there is one), so the PC doesn't sleep, idle or on a closed
+lid, while it runs.
+
+Usage:
+  autopilot               the screen: the run live (each picked repo, its task and its sessions
+                          with their time, ticking while one runs, cost and what the running one
+                          is doing; plan usage and resets, today's totals, the machine's health;
+                          the job running, the queue, recent events), or the picked repos when it isn't
+                          running (s starts it). a opens the list of every repo with a handoff,
+                          later tasks or ready night tasks, and the picked ones (space picks or
+                          unpicks, in run order; enter goes back); q or Ctrl-C leaves the screen,
+                          and the run goes on. Leaving prints the run's summary.
+  autopilot enable        install the systemd user unit, enable it (at boot, lingering so no
+                          login is needed) and start it; for the dedicated machine only
+  autopilot disable       remove the unit; a run going goes on until `autopilot stop`
+  autopilot start [REPO...]
+                          pick these repos too, start the run in the background if it isn't
+                          running (the enabled unit, or else a transient one), show the screen
+  autopilot pick REPO...  add to the picked repos;  autopilot unpick REPO...  remove from them
+  autopilot stop [--now]  stop after the current session (--now: stop that session too)
+  autopilot list          every repo with a handoff, later tasks or ready night tasks, and its state
+  autopilot run [--once] [REPO...]
+                          pick these too and run in the foreground (what the unit runs);
+                          --once: end when nothing is left to do now, instead of waiting for work
+  autopilot summary       the run's summary
+  autopilot add [--timing] [--name NAME] [--repo DIR] SCRIPT|-
+                          queue a bash script (a file, or - for stdin) to run in DIR (default:
+                          the current folder's git repo); --timing: a measurement
+  autopilot jobs [--all]  pending jobs by day and repo (--all: done and failed too)
+  autopilot rm ID         remove a pending job
+  autopilot results [--repo DIR] [--since EPOCH]
+                          finished jobs, newest first, with where their results are
+
+Repos are found from the saved handoffs (~/.claude/handoffs/<owner>/<repo>[.later].md) at
+~/organizations/<owner>/<repo> or ~/organizations/<repo> (AUTOPILOT_ORGS for another root).
+
+Files: ~/.cache/autopilot (AUTOPILOT_DIR): picked.json, status.json (the run, for the view),
+summary.md, week.json, heartbeat.json, crashed.json (a crashed run's status, set aside by
+`start`), background.log, runs/<start>/ (run.log, one stream log per session); the
+unit in ~/.config/systemd/user/autopilot.service. Settings (environment; `enable` copies them
+into the unit): AUTOPILOT_MAX_SESSIONS per repo per run (no limit), AUTOPILOT_SESSION_HOURS before a
+session is stopped (4), AUTOPILOT_STALE_SESSIONS in a row without a git ref moving before a repo
+stops (3), AUTOPILOT_MODEL (sonnet), AUTOPILOT_CHALLENGE_MODEL (opus: checks a "nothing to do" stop), AUTOPILOT_WEEK_PACE (1; 0: no pacing), AUTOPILOT_LIMIT_PROBE (3600; 0: no probe), AUTOPILOT_LOGIN_PROBE (900), AUTOPILOT_THRESHOLD (0.90: the 90% above, for both windows), AUTOPILOT_CLAUDE (the claude
+command, "claude"). Jobs in ~/.cache/autopilot/jobs.
+"""
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# The parts live in bin/autopilotlib/ (common, pacing, sessions, schedule, recovery, notify, service,
+# screen, runner); this file is the command line over them.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from autopilotlib.common import (STATE, STOP, UNIT, load_picked, load_status, read, save_picked,
+    handoff, jobs)
+from autopilotlib.schedule import candidates, toplevel
+from autopilotlib.recovery import beat_state, last_stop, live_status, load_beat, running
+from autopilotlib.service import disable, enable, start_background
+from autopilotlib.screen import view
+from autopilotlib.runner import run
+
+
+def main():
+    if sys.argv[1:2] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        sys.exit(0)
+    args = sys.argv[1:]
+    cmd = args.pop(0) if args else ""
+    if cmd == "":
+        view()
+    elif cmd == "list":
+        picked = load_picked()
+        for key, path, state in candidates(picked):
+            print(f"{key}  {state}{'  picked' if path in picked else ''}  ({path})")
+        st = live_status()
+        print("run: " + (f"going ({beat_state(load_beat(st['pid']), time.time()) or 'no heartbeat yet'})" if st
+                         else "going" if running() else "not running" + (
+                             f" ({w})" if (w := last_stop(load_status())) and w.startswith("crashed") else "")))
+    elif cmd in ("run", "start", "pick"):
+        once = cmd == "run" and "--once" in args
+        repos = [toplevel(a) for a in args if a != "--once"]
+        if cmd == "pick" and not repos:
+            sys.exit("usage: autopilot pick REPO...")
+        save_picked(load_picked() + repos)
+        if repos:
+            print(f"autopilot: picked {', '.join(handoff.repo_key(r) for r in repos)}")
+        if cmd == "run":
+            run(once)
+        elif cmd == "start":
+            if (why := start_background()) and why != "already running":
+                sys.exit(f"autopilot: {why}")
+            view()
+    elif cmd == "unpick":
+        repos = {toplevel(a) for a in args}
+        if not repos:
+            sys.exit("usage: autopilot unpick REPO...")
+        save_picked([p for p in load_picked() if p not in repos])
+        print(f"autopilot: unpicked {', '.join(handoff.repo_key(r) for r in sorted(repos))}"
+              + ("; a session going on one finishes first" if running() else ""))
+    elif cmd == "enable":
+        enable()
+    elif cmd == "disable":
+        disable()
+    elif cmd == "stop":
+        st = live_status()
+        if st is None:
+            if running() and "--now" in args:   # a run from an older autopilot
+                subprocess.run(["systemctl", "--user", "stop", UNIT], check=False)
+            elif running():
+                sys.exit("autopilot: this run predates graceful stop; `autopilot stop --now` stops it and its session")
+            else:
+                print("autopilot: not running")
+            return
+        STOP.touch()
+        if "--now" in args:
+            os.kill(st["pid"], signal.SIGTERM)
+            print("autopilot: stopping now, with its session")
+        else:
+            print("autopilot: will stop after the current session")
+    elif cmd == "summary":
+        text = read(STATE / "summary.md")
+        print(text or "autopilot: no run yet", end="" if text else "\n")
+    elif cmd == "add":
+        opts = {"timing": False, "name": None, "repo": None}
+        while args and args[0].startswith("--"):
+            a = args.pop(0)
+            if a == "--timing":
+                opts["timing"] = True
+            elif a in ("--name", "--repo") and args:
+                opts[a[2:]] = args.pop(0)
+            else:
+                sys.exit(f"autopilot add: unknown option {a}")
+        if len(args) != 1:
+            sys.exit("usage: autopilot add [--timing] [--name NAME] [--repo DIR] SCRIPT|-")
+        print(f"autopilot: queued {jobs.add(args[0], **opts)}")
+    elif cmd == "jobs":
+        jobs.list_jobs("--all" in args)
+    elif cmd == "rm":
+        if len(args) != 1:
+            sys.exit("usage: autopilot rm ID")
+        job = jobs.STATE / "pending" / args[0]
+        if not (job / "job.json").exists():
+            sys.exit(f"autopilot: no pending job {args[0]}")
+        if (st := live_status()) and (st.get("job") or {}).get("id") == args[0]:
+            sys.exit(f"autopilot: {args[0]} is running; `autopilot stop --now` first")
+        shutil.rmtree(job)
+        print(f"autopilot: removed {args[0]}")
+    elif cmd == "results":
+        repo = args[args.index("--repo") + 1] if "--repo" in args[:-1] else None
+        since = float(args[args.index("--since") + 1]) if "--since" in args[:-1] else 0.0
+        rows = jobs.finished_jobs(repo and jobs.repo_of(repo), since)
+        print("\n".join(f"{m['key']}: {jobs.result_line(j, m, t)}" for j, m, t in rows)
+              if rows else "autopilot: no finished jobs")
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

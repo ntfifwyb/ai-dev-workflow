@@ -1,0 +1,293 @@
+#!/usr/bin/env bash
+# local-ci: run a repository's checks on this machine and record the result on GitHub.
+#
+# Replaces GitHub Actions, whose minutes cost money on private repos. Each repository
+# keeps its checks in an executable `.local-ci` at its root. This runs it against the
+# committed HEAD and posts a `local-ci` commit status, which `gh pr checks` lists like
+# any other check.
+#
+# Usage:
+#   local-ci            run the checks, then post success/failure for HEAD
+#   local-ci --dry-run  run the checks only; the working tree may have changes
+#   local-ci push [git push args]
+#                       git push, then run the checks in the background, as a systemd
+#                       user unit so they outlive the shell that started them; follow
+#                       with `local-ci wait`. Under autopilot (CLAUDE_AUTOPILOT=1) the checks
+#                       are queued as an autopilot job instead, which prints its ID: the session
+#                       parks the task that needs the result in the night file and ends, and
+#                       autopilot runs the checks before its next session: in the checkout if
+#                       it is still at that commit and clean, else in a throwaway worktree in
+#                       ~/.cache/claude-worktrees
+#   local-ci wait [SHA] [--timeout SECONDS]
+#                       wait for the local-ci status of SHA (default HEAD), at most
+#                       SECONDS (default 1800): exit 0 on success, 1 on failure or a gh
+#                       error, 124 on timeout
+#   local-ci prune      delete finished branches (merged PRs, or already on the default
+#                       branch, and no open PR), on origin and here; every run that
+#                       posts a status also does this afterwards
+#
+# A failed run is retried once; a pass on the retry posts success marked "Flaky" (and
+# `local-ci wait` repeats it), so a flaky check is seen and fixed, never accepted silently.
+#
+# The status is only posted for a clean tree whose HEAD is already pushed, so it always
+# describes a commit GitHub has. Every run, foreground or background, logs to
+# ~/.cache/local-ci/<owner>/<repo>/<sha>.log, ending with its result line
+# ("local-ci: PASSED in XmYs" or "local-ci: FAILED after XmYs (exit N), ...").
+#
+# The checks run under `machine-guard run` (when installed): it refuses to start them on a
+# nearly full drive or after an unacknowledged WSL crash, and stops them if a drive fills
+# up mid-run; either way the status is an error, not a failure.
+set -euo pipefail
+
+dry_run=false
+push=false
+wait=false
+prune=false
+case "${1:-}" in
+	--dry-run) dry_run=true ;;
+	push) push=true; shift ;;
+	wait) wait=true; shift ;;
+	prune) prune=true ;;
+	"") ;;
+	-h|--help) sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
+	*) echo "usage: local-ci [--dry-run | push [git push args] | wait [SHA] [--timeout S] | prune]" >&2; exit 2 ;;
+esac
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+
+# Branches of merged PRs linger when a merge skips --delete-branch or its local half
+# fails (another worktree has the branch checked out). A branch is finished, and
+# deleted, when it has no open PR and its tip is a merged PR's head or already on the
+# default branch: anything committed to it since is kept.
+prune_merged() {
+	local repo default merged open name oid
+	read -r repo default < <(gh repo view --json nameWithOwner,defaultBranchRef \
+		--jq '"\(.nameWithOwner) \(.defaultBranchRef.name)"') && [ -n "$default" ] || return 1
+	merged=$(gh pr list --repo "$repo" --state merged --limit 100 \
+		--json headRefName,headRefOid,isCrossRepository \
+		--jq '.[] | select(.isCrossRepository | not) | "\(.headRefName) \(.headRefOid)"') || return 1
+	open=$(gh pr list --repo "$repo" --state open --limit 100 \
+		--json headRefName --jq '.[].headRefName') || return 1
+	git fetch -q --prune origin
+	declare -A merged_head=() open_pr=()
+	while read -r name oid; do [ -z "$name" ] || merged_head["$name $oid"]=1; done <<<"$merged"
+	while read -r name; do [ -z "$name" ] || open_pr[$name]=1; done <<<"$open"
+	finished() { # name sha
+		[ "$1" != "$default" ] && [ "$1" != HEAD ] && [ -z "${open_pr[$1]:-}" ] || return 1
+		[ -n "${merged_head["$1 $2"]:-}" ] || git merge-base --is-ancestor "$2" "origin/$default"
+	}
+	while read -r name oid; do
+		if finished "$name" "$oid" && git push -q origin --delete "$name"; then
+			echo "local-ci: deleted merged branch origin/$name"
+		fi
+	done < <(git for-each-ref --format='%(refname:lstrip=3) %(objectname)' refs/remotes/origin)
+	while read -r name oid; do
+		if finished "$name" "$oid" && git branch -q -D "$name" 2>/dev/null; then
+			echo "local-ci: deleted merged branch $name"
+		fi
+	done < <(git for-each-ref --format='%(refname:short) %(objectname)' refs/heads)
+}
+
+if $prune; then
+	prune_merged
+	exit
+fi
+
+if [ ! -x .local-ci ]; then
+	echo "local-ci: no executable .local-ci in $root" >&2
+	exit 2
+fi
+
+sha=$(git rev-parse HEAD)
+repo=$(gh repo view --json nameWithOwner -q .nameWithOwner)
+log_dir="$HOME/.cache/local-ci/$repo"
+log="$log_dir/$sha.log"
+
+post() { # state description
+	$dry_run && return 0
+	gh api -X POST "repos/$repo/statuses/$sha" \
+		-f state="$1" -f context=local-ci -f description="${2:0:140}" >/dev/null
+}
+
+# Refuse to run. A background or job run (from `local-ci push`) also posts an error status,
+# so `local-ci wait` stops instead of waiting for a run that never started.
+refuse() {
+	echo "local-ci: $1" >&2
+	if [ -n "${LOCAL_CI_BACKGROUND:-}${LOCAL_CI_JOB:-}" ]; then post error "Didn't run: $1" || true; fi
+	exit 2
+}
+
+# Waiting is bounded and watches one commit's status, never a process name: `pgrep -f`
+# matches the waiting loop itself, and gh errors hidden by 2>/dev/null once kept loops
+# spinning for hours.
+if $wait; then
+	timeout=1800
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--timeout) timeout=$2; shift 2 ;;
+			*) sha=$(git rev-parse "$1"); shift ;;
+		esac
+	done
+	waited=0
+	while :; do
+		read -r state desc < <(gh api "repos/$repo/commits/$sha/statuses" \
+			--jq '[.[] | select(.context == "local-ci")][0] | "\(.state // "none") \(.description // "")"') || {
+			echo "local-ci: gh api failed; not waiting." >&2; exit 1; }
+		case "$state" in
+			success)
+				echo "local-ci: ${sha:0:7} passed."
+				case "$desc" in Flaky*) echo "local-ci: $desc" >&2 ;; esac
+				exit 0 ;;
+			failure|error) echo "local-ci: ${sha:0:7} $state; log $log" >&2; exit 1 ;;
+		esac
+		if [ "$waited" -ge "$timeout" ]; then
+			echo "local-ci: still '$state' for ${sha:0:7} after ${timeout}s; log $log" >&2
+			exit 124
+		fi
+		sleep 15
+		waited=$((waited + 15))
+	done
+fi
+
+# The autopilot job for `local-ci push`: the checks of SHA, in this checkout if HEAD is still
+# SHA and clean, else in a detached worktree removed afterwards.
+job_script() { # sha
+	cat <<-JOB
+	set -euo pipefail
+	sha=$1
+	if [ "\$(git rev-parse HEAD)" = "\$sha" ] && [ -z "\$(git status --porcelain)" ]; then
+		exec env LOCAL_CI_JOB=1 local-ci
+	fi
+	wt="\$HOME/.cache/claude-worktrees/local-ci-\$(basename "\$PWD")-\${sha:0:12}"
+	git worktree add -q --detach "\$wt" "\$sha"
+	trap 'git worktree remove --force "\$wt"' EXIT
+	cd "\$wt"
+	LOCAL_CI_JOB=1 local-ci
+	JOB
+}
+
+# git has no post-push hook, and pre-push hooks here belong to Git LFS and to repos'
+# committed .githooks, so pushing through local-ci is what makes the checks automatic.
+if $push; then
+	git push "$@"
+	if [ -n "$(git status --porcelain)" ]; then
+		echo "local-ci: pushed, but the working tree has changes; commit them and run local-ci." >&2
+		exit 1
+	fi
+	# Under autopilot the session doesn't wait: the checks (VM runs and long builds
+	# included) become a job, run when the machine is free, before autopilot's next session.
+	# By then this checkout may be on another branch, so the job checks out the pushed commit
+	# in a throwaway worktree unless the checkout is still there and clean.
+	if [ "${CLAUDE_AUTOPILOT:-}" = 1 ] && command -v autopilot >/dev/null; then
+		job=$(job_script "$sha" | autopilot add --name "local-ci-${sha:0:7}" --repo "$root" -)
+		job=${job#autopilot: queued }
+		post pending "Queued as autopilot job $job on $(uname -n)"
+		echo "local-ci: queued the checks of $repo @ ${sha:0:7} as autopilot job $job."
+		echo "  Don't wait: park the task that needs the result in the night file (handoff night),"
+		echo "  naming $job, and end; autopilot runs it before its next session."
+		exit 0
+	fi
+	# A plain `setsid nohup ... &` dies with the shell call that started it under WSL
+	# (seen from Claude's shells: no log, no status), so the run goes to systemd. Its
+	# output goes to the log too, so a run that refuses to start still says why.
+	mkdir -p "$log_dir"
+	if ! systemd-run --user --collect --quiet --same-dir -p StandardOutput="append:$log" \
+		-p StandardError="append:$log" -E PATH="$PATH" -E HOME="$HOME" -E LOCAL_CI_BACKGROUND=1 "$(realpath "$0")" 2>/dev/null; then
+		LOCAL_CI_BACKGROUND=1 setsid nohup "$0" </dev/null >>"$log" 2>&1 &
+	fi
+	echo "local-ci: checking $repo @ ${sha:0:7} in the background."
+	echo "  log:  $log"
+	echo "  wait: local-ci wait ${sha:0:7}   (bounded; don't edit this tree until it finishes)"
+	exit 0
+fi
+
+if ! $dry_run; then
+	if [ -n "$(git status --porcelain)" ]; then
+		refuse "the working tree has changes; commit them (or use --dry-run)."
+	fi
+	git fetch -q origin
+	if [ -z "$(git branch -r --contains "$sha")" ]; then
+		refuse "${sha:0:7} is not on origin; push it first."
+	fi
+fi
+
+mkdir -p "$log_dir"
+
+
+# One run per machine at a time: runs compete for CPU and build output, and timing-
+# sensitive tests flake under that load. Others queue.
+exec 9>"$HOME/.cache/local-ci/.machine.lock"
+if ! flock -n 9; then
+	echo "local-ci: another run is using this machine; queued." >&2
+	post pending "Queued behind another local-ci run on $(uname -n)"
+	flock 9
+fi
+
+guard=()
+if command -v machine-guard >/dev/null; then
+	guard=(machine-guard run --label "local-ci $repo@${sha:0:7}" --)
+fi
+# A background run's output already goes to the log (systemd appends it), so teeing it
+# there too would write every line twice. A foreground run tees its checks and its result
+# line, so every log ends with the result, whichever way it ran.
+tee_to=$log
+if [ -n "${LOCAL_CI_BACKGROUND:-}" ]; then tee_to=/dev/null; fi
+
+run_checks() {
+	set +e
+	LOCAL_CI=1 LOCAL_CI_SHA=$sha "${guard[@]}" ./.local-ci 2>&1 | tee -a "$tee_to"
+	status=${PIPESTATUS[0]}
+	set -e
+}
+
+post pending "Running on $(uname -n)"
+echo "local-ci: $repo @ ${sha:0:7}, log $log"
+start=$(date +%s)
+run_checks
+# A failure is retried once, so one flaky test doesn't send a session off to fix code that
+# is fine. A pass on the retry is posted as success but marked flaky, never accepted
+# silently: the test still needs fixing. machine-guard's stop (75) is not retried.
+flaky=""
+if [ "$status" -ne 0 ] && ! { [ "$status" -eq 75 ] && [ ${#guard[@]} -gt 0 ]; }; then
+	first=$status
+	echo "local-ci: the checks failed (exit $first); retrying once" | tee -a "$tee_to"
+	post pending "First run failed (exit $first); retrying on $(uname -n)"
+	run_checks
+	if [ "$status" -eq 0 ]; then flaky="flaky: the first run failed (exit $first)"; fi
+fi
+took=$(( $(date +%s) - start ))
+took="$((took / 60))m$((took % 60))s"
+
+# Checks must not edit tracked files or move HEAD, or the status would describe
+# something other than what ran.
+if [ "$status" -eq 0 ] && ! $dry_run; then
+	if [ "$(git rev-parse HEAD)" != "$sha" ] || [ -n "$(git status --porcelain)" ]; then
+		echo "local-ci: the checks changed the working tree or HEAD:" | tee -a "$tee_to"
+		git status --short | tee -a "$tee_to"
+		status=1
+	fi
+fi
+
+if [ "$status" -eq 75 ] && [ ${#guard[@]} -gt 0 ]; then
+	post error "Stopped by machine-guard (low disk or an unacknowledged WSL crash); see the log"
+	echo "local-ci: machine-guard refused or stopped the checks (see above); log $log" | tee -a "$tee_to" >&2
+	exit 1
+elif [ "$status" -eq 0 ] && [ -n "$flaky" ]; then
+	post success "Flaky: passed on retry in $took on $(uname -n); the first run failed (exit $first), see the log"
+	echo "local-ci: PASSED on retry in $took, FLAKY: the first run failed (exit $first); fix the flaky check. Log $log" | tee -a "$tee_to" >&2
+	# An autopilot job's note goes into its result line, so the run's summary shows it.
+	if [ -n "${AUTOPILOT_OUT:-}" ]; then echo "$flaky" >"$AUTOPILOT_OUT/note" || true; fi
+elif [ "$status" -eq 0 ]; then
+	post success "Passed in $took on $(uname -n)"
+	echo "local-ci: PASSED in $took" | tee -a "$tee_to"
+else
+	post failure "Failed after $took on $(uname -n); log: ~/.cache/local-ci/$repo/${sha:0:12}…"
+	echo "local-ci: FAILED after $took (exit $status), log $log" | tee -a "$tee_to" >&2
+fi
+
+# After the status, so cleanup never delays or changes the result.
+if ! $dry_run; then
+	prune_merged 2>&1 | tee -a "$log" || echo "local-ci: couldn't prune merged branches." >&2
+fi
+[ "$status" -eq 0 ] || exit 1

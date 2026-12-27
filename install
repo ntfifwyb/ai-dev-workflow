@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""install: link this toolkit into place and wire it into Claude Code. Safe to rerun.
+
+  ~/.claude/skills/<name>   -> skills/<name>          (each skill)
+  ~/organizations/CLAUDE.md      -> workspace/CLAUDE.md
+  ~/.claude/CLAUDE.md       -> workspace/global-CLAUDE.md (rules for every folder)
+  ~/organizations/<org>/CLAUDE.md -> orgs/<org>/CLAUDE.md   (optional: one organization's rules)
+  ~/.local/bin/<tool>       -> bin/<tool>             (each tool)
+  ~/.claude/settings.json   statusLine and the hooks (handoff, recall, machine-guard, rules-hook), quiet UI,
+                            permission deny rules (secrets, force-pushes), transcripts kept a year (cleanupPeriodDays, for recall),
+                            merged in; every other setting is left as it is
+
+A path that exists and isn't already this toolkit's link is reported and left alone. A link
+in ~/.local/bin to a tool this toolkit no longer has (bin/nightq, removed) is removed.
+Usage: ./install [--check]   (--check changes nothing and exits 1 if anything would change)
+"""
+import json
+import os
+import sys
+from pathlib import Path
+
+TOOLKIT = Path(__file__).resolve().parent
+HOME = Path.home()
+SETTINGS = HOME / ".claude" / "settings.json"
+
+# Denied in every session, autopilot's included. Guardrails against a slip, not a sandbox: a
+# script can still read a file or push. .env.example and the like stay readable.
+DENY = [
+    "Read(~/.ssh/**)", "Read(//**/.env)", "Read(//**/.env.local)", "Read(//**/.env.*.local)",
+    "Read(//**/.env.production)",
+    *(f"Bash({cmd} {flag})" for cmd in ("git push", "git -C * push", "local-ci push")
+      for flag in ("--force*", "* --force*", "-f", "-f *", "* -f", "* -f *", "+*", "* +*")),
+]
+
+TRANSCRIPT_DAYS = 365
+
+
+def links():
+    yield from ((HOME / ".claude" / "skills" / d.name, d)
+                for d in sorted((TOOLKIT / "skills").iterdir()) if (d / "SKILL.md").is_file())
+    # A mod in the skills folder loads by itself in every session.
+    yield from ((HOME / ".claude" / "skills" / d.name, d)
+                for d in sorted((TOOLKIT / "mods").iterdir()) if (d / ".claude-plugin" / "plugin.json").is_file())
+    yield HOME / ".claude" / "CLAUDE.md", TOOLKIT / "workspace" / "global-CLAUDE.md"
+    yield HOME / "organizations" / "CLAUDE.md", TOOLKIT / "workspace" / "CLAUDE.md"
+    yield from ((HOME / "organizations" / d.name / "CLAUDE.md", d / "CLAUDE.md")
+                for d in sorted((TOOLKIT / "orgs").glob("*")) if (d / "CLAUDE.md").is_file())
+    yield from ((HOME / ".local" / "bin" / f.name, f) for f in sorted((TOOLKIT / "bin").iterdir())
+                if f.is_file() and os.access(f, os.X_OK))
+
+
+def wanted_settings(current):
+    s = json.loads(json.dumps(current))
+    s["statusLine"] = {"type": "command", "command": str(TOOLKIT / "bin" / "statusline"),
+                       "refreshInterval": 60}
+    # Global, so it holds in every directory and across updates.
+    s.update(spinnerTipsEnabled=False, showTurnDuration=False, promptSuggestionEnabled=False,
+             awaySummaryEnabled=False, verbose=False, feedbackSurveyRate=0, feedbackDrafts="quiet")
+    # Raw transcripts for a year (Claude Code's default is 30 days); recall's digests outlive them.
+    s["cleanupPeriodDays"] = max(s.get("cleanupPeriodDays") or 0, TRANSCRIPT_DAYS)
+    ours = {  # command suffix -> (matcher, hook)
+        "/handoff hook": ("startup|clear", {
+            "type": "command", "command": f"{TOOLKIT / 'bin' / 'handoff'} hook", "timeout": 30}),
+        # Digests of the sessions since the last start, for `recall search`; the Stop hook syncs them.
+        "/recall index --quiet": ("startup|clear", {
+            "type": "command", "command": f"{TOOLKIT / 'bin' / 'recall'} index --quiet", "timeout": 30}),
+        # Every kind of start, resumed and compacted sessions included: a session resumed
+        # after a WSL crash is the one that would rerun the job that crashed it.
+        "/machine-guard hook": ("startup|resume|clear|compact", {
+            "type": "command", "command": f"{TOOLKIT / 'bin' / 'machine-guard'} hook",
+            "timeout": 10}),
+    }
+    deny = s.setdefault("permissions", {}).setdefault("deny", [])
+    deny += [rule for rule in DENY if rule not in deny]
+    groups = s.setdefault("hooks", {}).setdefault("SessionStart", [])
+    # Drop any older copy of our hooks (e.g. from another checkout path), then add ours.
+    for g in groups:
+        g["hooks"] = [h for h in g.get("hooks", [])
+                      if not h.get("command", "").endswith(tuple(ours))]
+    groups[:] = [g for g in groups if g["hooks"]]
+    for matcher, hook in ours.values():
+        groups.append({"matcher": matcher, "hooks": [hook]})
+    # Edits and deletions of handoff files reach the other machines at the end of each turn.
+    stops = s["hooks"].setdefault("Stop", [])
+    for g in stops:
+        g["hooks"] = [h for h in g.get("hooks", [])
+                      if not h.get("command", "").endswith("/handoff sync --if-changed")]
+    stops[:] = [g for g in stops if g["hooks"]]
+    stops.append({"hooks": [{"type": "command", "timeout": 30,
+                             "command": f"{TOOLKIT / 'bin' / 'handoff'} sync --if-changed"}]})
+    # The workspace rules a session could forget, enforced: commit author, machine-guard,
+    # autopilot for long jobs (PreToolUse), the 150k handoff point (Stop, and
+    # PostToolBatch inside long turns).
+    for event, matcher, arg in (("PreToolUse", "Bash", "bash"), ("Stop", None, "stop"),
+                                ("PostToolBatch", None, "batch")):
+        groups = s["hooks"].setdefault(event, [])
+        for g in groups:
+            g["hooks"] = [h for h in g.get("hooks", [])
+                          if not h.get("command", "").endswith(f"/rules-hook {arg}")]
+        groups[:] = [g for g in groups if g["hooks"]]
+        hook = {"type": "command", "timeout": 30, "command": f"{TOOLKIT / 'bin' / 'rules-hook'} {arg}"}
+        groups.append({**({"matcher": matcher} if matcher else {}), "hooks": [hook]})
+    return s
+
+
+def stale_links():
+    """Links in ~/.local/bin into this toolkit's bin/ whose tool is gone."""
+    d, ours = HOME / ".local" / "bin", TOOLKIT / "bin"
+    for link in sorted(d.iterdir()) if d.is_dir() else []:
+        if link.is_symlink() and not link.exists():
+            target = Path(os.path.abspath(link.parent / os.readlink(link)))
+            if target.parent == ours:
+                yield link, target
+
+
+def main(check):
+    changes, conflicts = [], []
+    for link, target in stale_links():
+        changes.append(f"remove {link} (its tool {target.name} is gone)")
+        if not check:
+            link.unlink()
+    for link, target in links():
+        if link.is_symlink() and Path(os.readlink(link)).resolve() == target.resolve():
+            continue
+        if link.exists() or link.is_symlink():
+            conflicts.append(f"{link} exists and isn't a link to {target}; left alone")
+            continue
+        changes.append(f"link {link} -> {target}")
+        if not check:
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(target)
+
+    current = json.loads(SETTINGS.read_text()) if SETTINGS.exists() else {}
+    wanted = wanted_settings(current)
+    if wanted != current:
+        changes.append(f"update {SETTINGS} (statusLine, hooks, permission rules)")
+        if not check:
+            SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+            if SETTINGS.exists():
+                SETTINGS.with_name("settings.json.bak").write_text(SETTINGS.read_text())
+            SETTINGS.write_text(json.dumps(wanted, indent=2, ensure_ascii=False) + "\n")
+
+    for line in changes:
+        print(("would " if check else "") + line)
+    for line in conflicts:
+        print(f"! {line}", file=sys.stderr)
+    if not changes:
+        print("install: everything is in place")
+    return 1 if check and changes else 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] not in ([], ["--check"]):
+        sys.exit(__doc__)
+    sys.exit(main(sys.argv[1:] == ["--check"]))

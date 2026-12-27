@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""rules-hook: Claude Code hooks that enforce the workspace rules a session could forget.
+
+  rules-hook bash   PreToolUse hook (matcher Bash). Denies, with the fix in the reason:
+      - git commit when the author isn't the GitHub noreply address (git config user.email,
+        a -c user.email=… or an --author=…);
+      - git push / local-ci push when a commit to be pushed (HEAD, not yet on a remote) has
+        another author or committer email;
+      - a heavy build or test (cargo build/test/clippy/check/run/doc, npm/pnpm/yarn/bun
+        run build/test, make, ninja, cmake --build, go build/test, docker/podman build,
+        makepkg) not run as `machine-guard run --label … -- CMD`;
+      - a long job (cargo bench, hyperfine), even under machine-guard:
+        those go on autopilot's queue with `autopilot add`, never waited on.
+      Commands under `autopilot add` and `local-ci` (it guards its own checks) pass. The
+      command line is split like the shell does (quotes, ;, &&, ||, |, $( ), bash -c, cd);
+      heredoc bodies are data and aren't checked.
+  rules-hook stop   Stop hook. When a turn ends with the context past 150k tokens (the
+      status line's red), blocks the stop once and tells Claude to end with the handoff
+      skill. Again each 50k tokens after that, or after the handoff skill or `handoff save`
+      ran past 150k (markers in RULES_HOOK_DIR, default ~/.cache/rules-hook).
+  rules-hook batch  PostToolBatch hook. The same reminder in the middle of a turn, as context
+      beside the tool results, so a turn of hundreds of calls hears it too. Not in subagents.
+
+All read the hook's JSON on stdin and never fail the session: bad input lets the call through.
+Settings (environment): RULES_HOOK_EMAIL (the only address
+allowed; default: any GitHub noreply address), RULES_HOOK_TOKENS (150000).
+"""
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+EMAIL = os.environ.get("RULES_HOOK_EMAIL", "")
+WANTED = EMAIL or "<id>+<name>@users.noreply.github.com"
+HANDOFF_TOKENS = int(os.environ.get("RULES_HOOK_TOKENS", 150_000))  # bin/statusline's red
+REPEAT_TOKENS = 50_000
+TAIL_BYTES = 1 << 20
+STATE = Path(os.environ.get("RULES_HOOK_DIR") or Path.home() / ".cache" / "rules-hook")
+
+SEPARATORS = {";", "&&", "||", "|", "&", "(", ")", "|&", ";;"}
+PREFIXES = {"sudo", "time", "nice", "nohup", "env", "exec", "command", "timeout", "!", "ionice"}
+CARGO_HEAVY = {"build", "b", "test", "t", "clippy", "check", "c", "run", "r", "doc", "nextest",
+               "install"}
+JS_TOOLS = {"npm", "pnpm", "yarn", "bun"}
+LONG = {"hyperfine"}
+REDIRECT = re.compile(r"(\d*(?:>>?|<<?<?|>\|))(.*)")
+HEREDOC =re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n\s*\2[ \t]*(?=\n|$)", re.S)
+
+
+# ---- splitting a command line into simple commands -------------------------------------
+
+def simple_commands(command):
+    """[[token, ...], ...]: each simple command of a shell line, quotes removed."""
+    command = HEREDOC.sub(lambda m: m.group(0).split("\n", 1)[0], command)
+    command = command.replace("\\\n", " ").replace("\n", " ; ")
+    lex = shlex.shlex(command, posix=True, punctuation_chars=";&|()")
+    lex.whitespace_split = True
+    try:
+        tokens = list(lex)
+    except ValueError:  # unbalanced quotes: let the shell complain, not us
+        return []
+    out, cur, i = [], [], 0
+    while i < len(tokens):
+        t, i = tokens[i], i + 1
+        redirect = REDIRECT.fullmatch(t)
+        if redirect:  # > out, 2>/dev/null, 2>&1 (the & lexes apart): not part of the command
+            if i < len(tokens) and tokens[i] == "&" and t.endswith(">"):
+                i += 2
+            elif not redirect.group(2) and i < len(tokens) and tokens[i] not in SEPARATORS:
+                i += 1
+        elif t in SEPARATORS:  # "$(" splits as "…$" then "(", so a substitution is its own command
+            if cur:
+                out.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    if cur:
+        out.append(cur)
+    return out
+
+
+def strip_prefixes(cmd):
+    """The command itself, without VAR=x, sudo, timeout 60, nice -n 5 and the like."""
+    i = 0
+    while i < len(cmd):
+        t = cmd[i]
+        if re.fullmatch(r"\w+=.*", t):
+            i += 1
+        elif os.path.basename(t) in PREFIXES:
+            i += 1
+            while i < len(cmd) and (cmd[i].startswith("-") or re.fullmatch(r"[\d.]+[smhd]?", cmd[i])
+                                    or re.fullmatch(r"\w+=.*", cmd[i])):
+                i += 1
+        else:
+            break
+    return cmd[i:]
+
+
+# ---- what each command is ----------------------------------------------------------------
+
+def asks_help(cmd):
+    return any(a in ("-h", "--help", "-V", "--version") for a in cmd[1:])
+
+
+def heavy(cmd):
+    if asks_help(cmd):
+        return False
+    name, args = os.path.basename(cmd[0]), [a for a in cmd[1:] if not a.startswith(("-", "+"))]
+    first = args[0] if args else ""
+    if name == "cargo":
+        return first in CARGO_HEAVY
+    if name in JS_TOOLS:
+        if first in ("run", "run-script"):
+            return len(args) > 1 and re.match(r"(build|test)", args[1]) is not None
+        return first in ("test", "t") or (name != "npm" and first in ("build",))
+    if name in ("make", "ninja", "makepkg"):
+        return True
+    if name == "cmake":
+        return "--build" in cmd
+    if name == "go":
+        return first in ("build", "test")
+    if name in ("docker", "podman"):
+        return first == "build" or args[:2] == ["buildx", "build"]
+    return False
+
+
+def long_job(cmd):
+    name = os.path.basename(cmd[0])
+    if asks_help(cmd):
+        return False
+    if name in LONG:
+        return True
+    return name == "cargo" and [a for a in cmd[1:] if not a.startswith(("-", "+"))][:1] == ["bench"]
+
+
+def git_parts(cmd, cwd):
+    """(directory, subcommand, args, -c settings) of a git command."""
+    i, conf = 1, {}
+    while i < len(cmd) and cmd[i].startswith("-"):
+        if cmd[i] == "-C" and i + 1 < len(cmd):
+            cwd = os.path.join(cwd, os.path.expanduser(cmd[i + 1]))
+            i += 2
+        elif cmd[i] == "-c" and i + 1 < len(cmd):
+            k, _, v = cmd[i + 1].partition("=")
+            conf[k.lower()] = v
+            i += 2
+        else:
+            i += 1
+    return cwd, (cmd[i] if i < len(cmd) else ""), cmd[i + 1:], conf
+
+
+def git(cwd, *args):
+    r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=10)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def allowed(email):
+    return email == EMAIL if EMAIL else (email or "").endswith("@users.noreply.github.com")
+
+
+def commit_problem(cwd, args, conf):
+    for a in args:
+        if a.startswith("--author"):
+            m = re.search(r"<([^>]*)>", a)
+            if m and not allowed(m.group(1)):
+                return f"--author uses {m.group(1)}"
+    email = conf.get("user.email") or git(cwd, "config", "user.email")
+    if email is None and git(cwd, "rev-parse", "--git-dir") is None:
+        return None  # not a repo: git will say so
+    if not allowed(email):
+        return f"git config user.email is {email or 'unset'}; fix it: git config --global user.email '{WANTED}'"
+    return None
+
+
+def push_problem(cwd):
+    log = git(cwd, "log", "--format=%h %ae %ce", "HEAD", "--not", "--remotes")
+    bad = [line for line in (log or "").splitlines() if any(not allowed(e) for e in line.split()[1:])]
+    if not bad:
+        return None
+    shown = "; ".join(bad[:3]) + (f"; and {len(bad) - 3} more" if len(bad) > 3 else "")
+    return (f"commits to push have another author or committer email ({shown}). Rewrite them "
+            f"before pushing (git rebase -r <base> --exec 'git commit --amend --no-edit --reset-author'), "
+            f"since a pushed commit in a PR can't be rewritten away")
+
+
+def problems(command, cwd, guarded=False):
+    """Reasons to deny a Bash command line, in order."""
+    found = []
+    for cmd in simple_commands(command):
+        cmd = strip_prefixes(cmd)
+        if not cmd:
+            continue
+        name = os.path.basename(cmd[0])
+        if name == "cd":
+            target = os.path.expanduser(cmd[1]) if len(cmd) > 1 else str(Path.home())
+            cwd = os.path.join(cwd, target)
+        elif name in ("bash", "sh", "zsh") and "-c" in cmd[1:-1]:
+            found += problems(cmd[cmd.index("-c") + 1], cwd, guarded)
+        elif name == "git":
+            where, sub, args, conf = git_parts(cmd, cwd)
+            p = (commit_problem(where, args, conf) if sub == "commit"
+                 else push_problem(where) if sub == "push" else None)
+            if p:
+                found.append(f"Commits must be authored as {WANTED} (workspace rule): {p}.")
+        elif name == "local-ci":
+            p = push_problem(cwd) if cmd[1:2] == ["push"] else None
+            if p:
+                found.append(f"Commits must be authored as {WANTED} (workspace rule): {p}.")
+        elif name == "autopilot":
+            continue  # queued, so neither waited on nor run here
+        elif name == "machine-guard":
+            if "--" in cmd:
+                found += problems(shlex.join(cmd[cmd.index("--") + 1:]), cwd, guarded=True)
+        elif long_job(cmd):
+            found.append(f"`{shlex.join(cmd)}` is a long job (workspace rule: never wait on one). Queue "
+                         f"it with `autopilot add` (a script, or - for stdin; --timing for a measurement) "
+                         f"and park the task that needs its result in `handoff night`'s file.")
+        elif heavy(cmd) and not guarded:
+            found.append(f"`{shlex.join(cmd)}` is a heavy job (workspace rule). Run it as "
+                         f"`machine-guard run --label '<what>' -- {shlex.join(cmd)}`.")
+    return found
+
+
+# ---- the hooks ----------------------------------------------------------------------------
+
+def bash_hook(d):
+    if d.get("tool_name") != "Bash":
+        return
+    command = (d.get("tool_input") or {}).get("command") or ""
+    found = problems(command, d.get("cwd") or os.getcwd())
+    if found:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "deny",
+            "permissionDecisionReason": "rules-hook: " + " ".join(found)}}))
+
+
+def context_tokens(usage):
+    return sum(usage.get(k) or 0 for k in
+               ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+
+
+def is_handoff(block):
+    if block.get("type") != "tool_use":
+        return False
+    inp = block.get("input") or {}
+    return ((block.get("name") == "Skill" and str(inp.get("skill", "")).split(":")[-1] == "handoff")
+            or (block.get("name") == "Bash" and any(
+                [os.path.basename(c[0]), *c[1:2]] == ["handoff", "save"]
+                for c in map(strip_prefixes, simple_commands(str(inp.get("command", "")))) if c)))
+
+
+def entries(lines):
+    """(context tokens or None, whether it hands off) of each main-thread assistant line."""
+    for line in lines:
+        if '"assistant"' not in line:
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:  # includes the cut first line of a tail
+            continue
+        if e.get("type") != "assistant" or e.get("isSidechain"):
+            continue
+        msg = e.get("message") or {}
+        usage = msg.get("usage")
+        yield (context_tokens(usage) if isinstance(usage, dict) else None,
+               any(is_handoff(b) for b in msg.get("content") or [] if isinstance(b, dict)))
+
+
+def transcript_state(path):
+    """(context tokens at the last turn, tokens when the handoff last ran past the line or None)."""
+    tokens, handed = None, None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for size, handoff in entries(f):
+            if size is not None:
+                tokens = size
+                if tokens < HANDOFF_TOKENS:
+                    handed = None
+            if handoff and tokens is not None and tokens >= HANDOFF_TOKENS:
+                handed = tokens
+    return tokens, handed
+
+
+def under_the_line(path):
+    """Whether the transcript's tail already shows a context under the line: the usual case,
+    checked after every tool batch, so it mustn't parse a transcript of many MB."""
+    with open(path, "rb") as f:
+        f.seek(max(0, os.path.getsize(path) - TAIL_BYTES))
+        tail = f.read().decode("utf-8", "replace")
+    sizes = [size for size, _ in entries(tail.splitlines()) if size is not None]
+    return bool(sizes) and sizes[-1] < HANDOFF_TOKENS
+
+
+def reminder(d, kind):
+    """The hand-off message when one is due, else None: at the line, then again each
+    REPEAT_TOKENS after the last one of this kind or after a handoff."""
+    session, path = d.get("session_id"), d.get("transcript_path")
+    if not session or not path or not os.path.exists(path) or under_the_line(path):
+        return None
+    tokens, handed = transcript_state(path)
+    if tokens is None or tokens < HANDOFF_TOKENS:
+        return None
+    marker = STATE / kind / re.sub(r"[^\w.-]", "_", session)
+    try:
+        reminded = int(marker.read_text() or HANDOFF_TOKENS)
+    except (OSError, ValueError):
+        reminded = None
+    if reminded is not None and tokens < reminded:  # compacted since, and grown past the line again
+        reminded = None
+    last = max((t for t in (reminded, handed) if t is not None), default=None)
+    if last is not None and tokens < last + REPEAT_TOKENS:
+        return None
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(str(tokens))
+    month_ago = time.time() - 30 * 86400
+    for old in marker.parent.iterdir():
+        if old.stat().st_mtime < month_ago:
+            old.unlink(missing_ok=True)
+    return (f"rules-hook: the context is {round(tokens / 1000)}k tokens, past the "
+            f"{HANDOFF_TOKENS // 1000}k handoff point (workspace rule: one task per session). Bring "
+            f"the current step to a safe point, then end with the handoff skill so the work "
+            f"continues after /clear.")
+
+
+def stop_hook(d):
+    if d.get("stop_hook_active"):
+        return
+    message = reminder(d, "stopped")
+    if message:
+        print(json.dumps({"decision": "block", "reason": message}))
+
+
+def batch_hook(d):
+    if d.get("agent_id"):  # a subagent: transcript_path is the main session's
+        return
+    message = reminder(d, "batch")
+    if message:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PostToolBatch", "additionalContext": message}}))
+
+
+def main():
+    if sys.argv[1:2] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return
+    if sys.argv[1:] not in (["bash"], ["stop"], ["batch"]):
+        sys.exit(__doc__)
+    try:
+        d = json.load(sys.stdin)
+        {"bash": bash_hook, "stop": stop_hook, "batch": batch_hook}[sys.argv[1]](d)
+    except Exception as e:  # a broken hook must never block the session
+        print(f"rules-hook: {e}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
