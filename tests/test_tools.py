@@ -47,7 +47,7 @@ class StatuslineTest(unittest.TestCase):
              "rate_limits": {"five_hour": {"used_percentage": 63}, "seven_day": {"used_percentage": 22}}}
         self.assertEqual(statusline(d).strip(), "Opus 5.5 · medium · repo · 84k/150k · 5h 63% · week 22%")
         self.assertEqual(statusline(d, 47).strip(), "Opus 5.5 · repo · 84k/150k · 5h 63%")
-        self.assertEqual(statusline(d, 30).strip(), "84k/150k · 5h 63%")
+        self.assertEqual(statusline(d, 27).strip(), "84k/150k · 5h 63%")
         self.assertEqual(statusline(d, 10).strip(), "84k/150k")
 
     def test_missing_fields_are_skipped(self):

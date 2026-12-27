@@ -1432,7 +1432,7 @@ class RunTest(unittest.TestCase):
         repo("org/ready", "org/ready")
         repo("org/later", "org/later")
         repo("org/empty", "org/empty")
-        repo("toolkit", "org/repo")   # a repo at the top of organizations
+        repo("repo", "org/repo")   # a repo at the top of organizations
         repo("org/none", "org/none")
         h = self.home / ".claude" / "handoffs" / "org"
         h.mkdir(parents=True)
@@ -1454,7 +1454,7 @@ class RunTest(unittest.TestCase):
             f"org/later  2 later tasks, 1 needs you, 1 malformed line (handoff check)  ({orgs}/org/later)",
             f"org/night  1 night task ready  ({orgs}/org/night)",
             f"org/ready  blocked: which size?  ({orgs}/org/ready)",
-            f"org/repo  ready  ({orgs}/toolkit)",
+            f"org/repo  ready  ({orgs}/repo)",
             "run: not running"])
 
 
