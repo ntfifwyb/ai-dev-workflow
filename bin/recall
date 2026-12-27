@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""recall: answer "when / why did we ...?" across every project and machine, at no token cost.
+
+Claude Code deletes transcripts after cleanupPeriodDays, and they never leave the machine.
+recall keeps a short digest of each session, written by this script, not by Claude, in the
+synced handoffs repo, so it reaches GitHub and the other machines like the handoffs do:
+
+  ~/.claude/handoffs/sessions/<key>/<YYYY-MM-DD>-<session id>.md
+
+<key> is the same as auto memory's (owner/repo, or _home/<path>; sessions outside ~ are
+skipped). A digest holds the session's start and end, machine, folder and branch, what the
+user typed (each message cut to 1,000 characters), the last reply (1,500), the files it
+edited and the PRs it named. Secrets that look like tokens, keys or passwords are replaced
+by [redacted] first, and so is any long random-looking token, labelled or not (hex hashes,
+UUIDs and Anthropic IDs stay); a pasted block is kept only as [pasted N lines], since that
+is where an unlabelled password arrives. Its usage line holds the session's turns (messages
+typed), API calls, tokens (input, cache read, cache write, output, subagents included), peak
+context, its API-price cost and how it ran (cli, or headless: autopilot and other -p runs).
+
+Usage:
+  recall index [--quiet]   digest the transcripts that changed since the last run (at most
+                           ~20 s per run; the rest wait for the next). SessionStart hook; the
+                           handoff Stop hook pushes the digests.
+  recall search REGEX [--repo KEY] [--since YYYY-MM-DD] [--all]
+                           case-insensitive, in the digests, then in the commit messages
+                           and docs/DECISIONS.md of every repo under ~/organizations.
+                           Newest first; --all lifts the 40-hit limit.
+  recall usage [--by week|month|day] [--sessions] [--repo KEY] [--since YYYY-MM-DD]
+                           per-session tokens, turns and cost over time, from the digests:
+                           one row per week (default) with sessions, turns, tokens and cost,
+                           and the median session's tokens, peak context and cost; --sessions
+                           lists each session instead. Cost is at API prices (PRICES, from
+                           platform.claude.com/docs/en/about-claude/pricing), not what a plan
+                           bills; it tells whether a change made sessions cheaper. Digests
+                           written before recall recorded usage are counted apart.
+  recall show ID           print a session's digest (ID: its first characters); the raw
+                           transcript, if this machine still has it, resumes with
+                           `claude --resume <id>`.
+"""
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+handoff = SourceFileLoader("handoff", str(Path(__file__).resolve().parent / "handoff")).load_module()
+
+HOME = Path.home()
+SESSIONS = handoff.ROOT / "sessions"
+STATE = HOME / ".cache" / "recall" / "state.json"
+ORGS = HOME / "organizations"
+BUDGET_SECONDS = 20
+USER_CHARS, REPLY_CHARS = 1000, 1500
+LIMIT = 40
+DIGEST_VERSION = 2   # bump to re-digest every transcript still on this machine
+
+# USD per million tokens: (input, output, cache-read multiple of input), by model ID.
+# Cache writes are 1.25x input (5 minutes) or 2x (1 hour). An ID may end in a date.
+PRICES = {
+    "claude-fable-5-2": (8, 40, 0.025), "claude-mythos-5-2": (8, 40, 0.025),
+    "claude-fable-5-1": (10, 50, 0.025), "claude-mythos-5-1": (10, 50, 0.025),
+    "claude-fable-5": (10, 50, 0.1), "claude-mythos-5": (10, 50, 0.1),
+    "claude-opus-5-6": (4, 20, 0.05), "claude-opus-5-5": (4, 20, 0.05), "claude-opus-5": (5, 25, 0.1),
+    "claude-opus-4-8": (5, 25, 0.1), "claude-opus-4-7": (5, 25, 0.1),
+    "claude-opus-4-6": (5, 25, 0.1), "claude-opus-4-5": (5, 25, 0.1),
+    "claude-opus-4-1": (15, 75, 0.1), "claude-opus-4": (15, 75, 0.1),
+    "claude-sonnet-5-6": (2, 10, 0.05), "claude-sonnet-5-5": (2, 10, 0.05), "claude-sonnet-5": (2, 10, 0.1),
+    "claude-sonnet-4-6": (3, 15, 0.1), "claude-sonnet-4-5": (3, 15, 0.1), "claude-sonnet-4": (3, 15, 0.1),
+    "claude-haiku-5-5": (0.1, 0.5, 0.1), "claude-haiku-4-5": (1, 5, 0.1),
+}
+FAST = {"claude-fable-5-2": (16, 80), "claude-mythos-5-2": (16, 80), "claude-opus-5-5": (8, 40),
+        "claude-opus-5": (10, 50), "claude-opus-4-8": (10, 50)}
+HAIKU_LONG = ("claude-haiku-5-5", 100_000, (0.5, 2.5))   # a prompt over 100k tokens pays more
+WEB_SEARCH = 0.01
+USAGE_FIELDS = ("turns", "calls", "input", "cache_read", "cache_write", "output", "peak", "cost")
+
+SECRETS = [
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}"),
+    re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{30,}"),          # Telegram bot tokens
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),   # JWTs
+    re.compile(r"(?i)\b[a-z]+://[^/\s:@]+:([^@\s]+)@"),  # passwords in URLs: user:pass@
+]
+ASSIGNED = re.compile(r"(?i)\b([a-z_]*(?:password|passwd|secret|token|api[_-]?key)[a-z_]*)(\s*[:=]\s*)(\S+)")
+# Unlabelled tokens: 20+ characters with upper, lower and digits mixed the way random text
+# mixes them (digits in 2+ places, lowercase in short runs). CamelCaseNames2 and paths have
+# long lowercase runs; hex hashes and UUIDs have no uppercase.
+TOKEN = re.compile(r"(?<![\w+/=-])[A-Za-z0-9+/_-]{20,}={0,2}(?![\w+/=-])")
+ANTHROPIC_ID = re.compile(r"(?:^|/)(?:srv)?(?:toolu|msg|req|session)_0")
+PASTED = re.compile(r"<pasted_content\b[^>]*>(.*?)(?:</pasted_content>|$)", re.S)
+PR = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
+
+
+def redact(text):
+    for pattern in SECRETS:
+        text = pattern.sub("[redacted]", text)
+    text = ASSIGNED.sub(lambda m: m.group(1) + m.group(2) + "[redacted]", text)
+    return TOKEN.sub(lambda m: "[redacted]" if random_looking(m.group()) else m.group(), text)
+
+
+def random_looking(token):
+    if ANTHROPIC_ID.search(token) or not re.search("[A-Z]", token):
+        return False
+    lower, digits = re.findall("[a-z]+", token), re.findall("[0-9]+", token)
+    return len(digits) >= 2 and bool(lower) and sum(map(len, lower)) / len(lower) <= 3.0
+
+
+def drop_pasted(text):
+    return PASTED.sub(lambda m: f"[pasted {len(m.group(1).strip().splitlines())} lines]", text)
+
+
+def one_line(text, limit):
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit] + " …"
+
+
+def user_text(content):
+    """What the user typed, or None for tool results, hook output and shell echoes."""
+    if isinstance(content, list):
+        parts = [c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
+        if not parts:
+            return None
+        content = "\n".join(parts)
+    if not isinstance(content, str):
+        return None
+    if m := re.match(r"\s*<command-name>(.*?)</command-name>", content, re.S):
+        args = re.search(r"<command-args>(.*?)</command-args>", content, re.S)
+        return (m.group(1).strip() + " " + (args.group(1).strip() if args else "")).strip()
+    if m := re.match(r"\s*<bash-input>(.*?)</bash-input>", content, re.S):
+        return "! " + m.group(1).strip()
+    if content.lstrip().startswith(("<bash-std", "<local-command", "<system-reminder>", "<command-")):
+        return None
+    return drop_pasted(content).strip() or None
+
+
+def price_of(model):
+    key = re.sub(r"-\d{8}$", "", model)   # not a prefix match: a new claude-opus-5-7 isn't claude-opus-5
+    return key if key in PRICES else None
+
+
+def call_cost(model, u):
+    """API-price cost in USD of one call's usage, or None for a model PRICES doesn't know."""
+    key = price_of(model)
+    if not key:
+        return None
+    inp, out, read = PRICES[key]
+    if u.get("speed") == "fast" and key in FAST:
+        inp, out = FAST[key]
+    cin, cread, cwrite = (u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    if key == HAIKU_LONG[0] and cin + cread + cwrite > HAIKU_LONG[1]:
+        inp, out = HAIKU_LONG[2]
+    split = u.get("cache_creation") or {}
+    w1h = split.get("ephemeral_1h_input_tokens") or 0
+    w5m = cwrite - w1h if split else cwrite
+    usd = (cin * inp + cread * inp * read + w5m * inp * 1.25 + w1h * inp * 2 + (u.get("output_tokens") or 0) * out) / 1e6
+    usd += ((u.get("server_tool_use") or {}).get("web_search_requests") or 0) * WEB_SEARCH
+    return usd * (1.1 if u.get("inference_geo") == "us" else 1)
+
+
+def usage(paths, turns):
+    """The usage line's fields for a session's transcript files (main, then subagents)."""
+    calls, headless = {}, False   # message id -> (model, usage); a streamed reply repeats its usage
+    for path in paths:
+        with open(path, errors="replace") as f:
+            for line in f:
+                if '"usage"' not in line and '"entrypoint"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                headless = headless or (d.get("entrypoint") or "").startswith("sdk")
+                m = d.get("message") if d.get("type") == "assistant" else None
+                if isinstance(m, dict) and isinstance(m.get("usage"), dict) and m.get("model") != "<synthetic>":
+                    calls[m.get("id") or d.get("uuid")] = (m.get("model") or "", m["usage"])
+    f = dict.fromkeys(USAGE_FIELDS, 0)
+    f["turns"], f["calls"], unpriced = turns, len(calls), set()
+    for model, u in calls.values():
+        cin, cread, cwrite = (u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+        f["input"] += cin
+        f["cache_read"] += cread
+        f["cache_write"] += cwrite
+        f["output"] += u.get("output_tokens") or 0
+        f["peak"] = max(f["peak"], cin + cread + cwrite)
+        usd = call_cost(model, u)
+        if usd is None:
+            unpriced.add(model)
+        else:
+            f["cost"] += usd
+    line = " ".join(f"{k} {round(v, 4) if k == 'cost' else v}" for k, v in f.items())
+    line += f" via {'headless' if headless else 'cli'}"
+    return line + "".join(f" unpriced {m}" for m in sorted(unpriced))
+
+
+def digest(path):
+    """(key, file name, text) for one transcript, or None when it has nothing to keep."""
+    sid, cwd, branch, start, end = path.stem, None, None, None, None
+    said, reply, edited, prs = [], "", [], []
+    with open(path, errors="replace") as f:
+        for line in f:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(d, dict) or d.get("type") not in ("user", "assistant"):
+                continue
+            cwd = cwd or d.get("cwd")
+            branch = d.get("gitBranch") or branch
+            if t := d.get("timestamp"):
+                start, end = start or t, t
+            content = (d.get("message") or {}).get("content")
+            if d["type"] == "user":
+                if d.get("isMeta") or d.get("isCompactSummary"):
+                    continue
+                if (text := user_text(content)) is not None:
+                    said.append(text)
+                for c in content if isinstance(content, list) else []:
+                    if isinstance(c, dict) and c.get("type") == "tool_result":
+                        prs += PR.findall(json.dumps(c.get("content")))
+            else:
+                for c in content if isinstance(content, list) else []:
+                    if not isinstance(c, dict):
+                        continue
+                    if c.get("type") == "text" and c.get("text", "").strip():
+                        reply = c["text"]
+                        prs += PR.findall(reply)
+                    elif c.get("type") == "tool_use":
+                        fp = (c.get("input") or {}).get("file_path")
+                        if fp and c.get("name") in ("Edit", "Write", "NotebookEdit"):
+                            edited.append(fp)
+    if not said or not cwd or not start:
+        return None
+    key = handoff.memory_key(cwd) if Path(cwd).is_dir() else repo_less_key(cwd)
+    if not key:
+        return None
+    lines = [f"session {sid}", f"machine {os.uname().nodename}", f"start {start}", f"end {end}",
+             f"folder {cwd}"] + ([f"branch {branch}"] if branch and branch != "HEAD" else [])
+    lines += [f"> {one_line(t, USER_CHARS)}" for t in dict.fromkeys(said)]   # a resumed session repeats some
+    if reply:
+        lines.append(f"= {one_line(reply, REPLY_CHARS)}")
+    lines += [f"edited {p}" for p in dict.fromkeys(edited)]
+    lines += [f"pr {p}" for p in dict.fromkeys(prs)]
+    lines.append("usage " + usage([path, *sorted((path.parent / path.stem / "subagents").glob("*.jsonl"))], len(said)))
+    return key, f"{start[:10]}-{sid}.md", redact("\n".join(lines)) + "\n"
+
+
+def repo_less_key(cwd):
+    """A folder that is gone (a removed worktree, say): keyed by its path under ~ alone."""
+    try:
+        rel = Path(cwd).relative_to(HOME)
+    except ValueError:
+        return None
+    if ".cache" in rel.parts or ".claude" in rel.parts:   # throwaway worktrees and scratch
+        return None
+    return str(Path("_home") / rel)
+
+
+def transcripts():
+    root = HOME / ".claude" / "projects"
+    return sorted(root.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime) if root.is_dir() else []
+
+
+def index(quiet=False):
+    if not (handoff.ROOT / ".git").is_dir():
+        if not quiet:
+            print("recall: handoffs don't sync yet (handoff setup OWNER/REPO); nothing indexed")
+        return
+    try:
+        state = json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        state = {}
+    began, done, left = time.monotonic(), 0, 0
+    for t in transcripts():
+        stamp = f"{DIGEST_VERSION}:{t.stat().st_mtime_ns}:{t.stat().st_size}"
+        if state.get(str(t)) == stamp:
+            continue
+        if time.monotonic() - began > BUDGET_SECONDS:
+            left += 1
+            continue
+        if got := digest(t):
+            key, name, text = got
+            out = SESSIONS / key / name
+            if not out.exists() or out.read_text() != text:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                tmp = out.with_name(out.name + ".tmp")   # *.tmp never syncs
+                tmp.write_text(text)
+                tmp.replace(out)
+                done += 1
+        state[str(t)] = stamp
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(state))
+    if not quiet:
+        print(f"recall: {done} digest(s) written" + (f", {left} left for the next run" if left else ""))
+
+
+def repos():
+    """Every git repo under ~/organizations, up to two levels down (org/repo)."""
+    for git in sorted(ORGS.glob("*/.git")) + sorted(ORGS.glob("*/*/.git")) if ORGS.is_dir() else []:
+        yield git.parent
+
+
+def search(pattern, repo=None, since=None, limit=LIMIT):
+    try:
+        rx = re.compile(pattern, re.I)
+    except re.error as e:
+        sys.exit(f"recall: bad pattern: {e}")
+    hits = []   # (date, text)
+    for f in SESSIONS.rglob("*.md") if SESSIONS.is_dir() else []:
+        key = str(f.parent.relative_to(SESSIONS))
+        if (repo and key != repo) or (since and f.name[:10] < since):
+            continue
+        lines = f.read_text(errors="replace").splitlines()
+        found = [l for l in lines if rx.search(l) and not l.startswith(("session ", "machine ", "end ", "usage "))]
+        if found:
+            head = f"session {f.stem[11:19]}  {key}  {f.name[:10]}"
+            hits.append((f.name[:10], head + "".join(f"\n    {one_line(l, 220)}" for l in found[:3])
+                         + (f"\n    (+{len(found) - 3} more lines: recall show {f.stem[11:19]})" if len(found) > 3 else "")))
+    for r in repos():
+        key = handoff.repo_key(r)
+        if repo and key != repo:
+            continue
+        cmd = ["git", "-C", str(r), "log", "--all", "-i", "-E", f"--grep={pattern}",
+               "--format=%as %h %s", "--max-count=200"] + ([f"--since={since}"] if since else [])
+        out = subprocess.run(cmd, capture_output=True, text=True).stdout
+        for line in out.splitlines():
+            hits.append((line[:10], f"commit {key}  {line}"))
+        dec = r / "docs" / "DECISIONS.md"
+        if dec.is_file():
+            heading = ""
+            for line in dec.read_text(errors="replace").splitlines():
+                if line.startswith("## "):
+                    heading = line[3:]
+                elif rx.search(line) and (not since or heading[:10] >= since):
+                    hits.append((heading[:10], f"decision {key}  {heading}\n    {one_line(line, 220)}"))
+    hits.sort(key=lambda h: h[0], reverse=True)
+    for _, text in hits[:limit]:
+        print(text)
+    if len(hits) > limit:
+        print(f"(+{len(hits) - limit} older hits: narrow with --repo/--since, or --all)")
+    if not hits:
+        print("recall: nothing found")
+
+
+def parse_usage(line):
+    """The usage line's numbers, plus 'via'; None for a line that isn't one."""
+    words = line.split()[1:]
+    if len(words) % 2:
+        return None
+    pairs = list(zip(words[::2], words[1::2]))
+    try:
+        out = {k: float(v) for k, v in pairs if k in USAGE_FIELDS}
+    except ValueError:
+        return None
+    if set(out) != set(USAGE_FIELDS):
+        return None
+    out["via"] = dict(pairs).get("via", "cli")
+    out["unpriced"] = [v for k, v in pairs if k == "unpriced"]
+    return out
+
+
+def sessions_usage(repo=None, since=None):
+    """(date, key, session id, usage or None) for every digest, oldest first."""
+    rows = []
+    for f in SESSIONS.rglob("*.md") if SESSIONS.is_dir() else []:
+        key = str(f.parent.relative_to(SESSIONS))
+        if (repo and key != repo) or (since and f.name[:10] < since):
+            continue
+        u = None
+        for line in f.read_text(errors="replace").splitlines():
+            if line.startswith("usage "):
+                u = parse_usage(line)
+        rows.append((f.name[:10], key, f.stem[11:], u))
+    return sorted(rows)
+
+
+def period(date, by):
+    if by == "day":
+        return date
+    if by == "month":
+        return date[:7]
+    d = datetime.date.fromisoformat(date)
+    return (d - datetime.timedelta(days=d.weekday())).isoformat()   # the Monday that starts its week
+
+
+def median(xs):
+    xs = sorted(xs)
+    n = len(xs)
+    return 0 if not n else xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2
+
+
+def total_tokens(u):
+    return u["input"] + u["cache_read"] + u["cache_write"] + u["output"]
+
+
+def size(n):
+    return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else f"{n:.0f}"
+
+
+def table(rows):
+    """Columns of numbers (or $ amounts) right-aligned, the rest left-aligned."""
+    cols = list(zip(*[[str(c) for c in r] for r in rows]))
+    widths = [max(map(len, c)) for c in cols]
+    right = [i > 0 and all(re.match(r"[\d$]", v) for v in c[1:]) for i, c in enumerate(cols)]
+    return "\n".join("  ".join(c.rjust(w) if r else c.ljust(w) for c, w, r in zip(map(str, row), widths, right)).rstrip()
+                     for row in rows)
+
+
+def usage_report(by="week", per_session=False, repo=None, since=None):
+    rows = sessions_usage(repo, since)
+    known = [r for r in rows if r[3]]
+    if not known:
+        print("recall: no session usage recorded yet" + (f" ({len(rows)} older digest(s) without it)" if rows else ""))
+        return
+    if per_session:
+        out = [("date", "session", "repo", "via", "turns", "calls", "tokens", "peak", "cost")]
+        out += [(d, sid[:8], key, u["via"], f"{u['turns']:.0f}", f"{u['calls']:.0f}", size(total_tokens(u)),
+                 size(u["peak"]), f"${u['cost']:.2f}") for d, key, sid, u in known]
+    else:
+        groups = {}
+        for d, _, _, u in known:
+            groups.setdefault(period(d, by), []).append(u)
+        out = [(by, "sessions", "headless", "turns", "tokens", "cost", "median: tokens", "peak", "cost")]
+        for p, us in [*groups.items(), ("total", [u for _, _, _, u in known])]:
+            out.append((p, len(us), sum(u["via"] == "headless" for u in us), f"{sum(u['turns'] for u in us):.0f}",
+                        size(sum(map(total_tokens, us))), f"${sum(u['cost'] for u in us):.2f}",
+                        size(median(map(total_tokens, us))), size(median(u["peak"] for u in us)),
+                        f"${median(u['cost'] for u in us):.2f}"))
+    print(table(out))
+    notes = []
+    if len(rows) > len(known):
+        notes.append(f"{len(rows) - len(known)} digest(s) from before recall recorded usage left out")
+    if unpriced := sorted({m for _, _, _, u in known for m in u["unpriced"]}):
+        notes.append("not priced (add to PRICES): " + ", ".join(unpriced))
+    notes.append("cost at API prices; tokens count cache reads, so cost is the number to compare")
+    print("".join(f"\n({n})" for n in notes))
+
+
+def show(prefix):
+    found = [f for f in SESSIONS.rglob("*.md") if f.stem[11:].startswith(prefix)] if SESSIONS.is_dir() else []
+    if len(found) != 1:
+        sys.exit(f"recall: {len(found)} sessions start with {prefix!r}")
+    print(found[0].read_text(), end="")
+    sid = found[0].stem[11:]
+    raw = [t for t in transcripts() if t.stem == sid]
+    print(f"\n(raw transcript on this machine: {raw[0]}; `claude --resume {sid}` from its folder)" if raw
+          else "\n(no raw transcript on this machine)")
+
+
+def main():
+    if sys.argv[1:2] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        sys.exit(0)
+    args = sys.argv[1:]
+    cmd = args.pop(0) if args else ""
+    opts = {}
+    for flag in ("--repo", "--since", "--by"):
+        if flag in args:
+            i = args.index(flag)
+            if i + 1 >= len(args):
+                sys.exit(f"recall: {flag} needs a value")
+            opts[flag[2:]] = args[i + 1]
+            del args[i:i + 2]
+    if cmd == "index":
+        try:
+            index(quiet="--quiet" in args)
+        except Exception as e:   # a hook must never block a session
+            print(f"recall index: {e}", file=sys.stderr)
+    elif cmd == "search" and args:
+        limit = 10 ** 9 if "--all" in args else LIMIT
+        args = [a for a in args if a != "--all"]
+        search(" ".join(args), opts.get("repo"), opts.get("since"), limit)
+    elif cmd == "usage" and args in ([], ["--sessions"]) and opts.get("by", "week") in ("week", "month", "day"):
+        usage_report(opts.get("by", "week"), bool(args), opts.get("repo"), opts.get("since"))
+    elif cmd == "show" and len(args) == 1:
+        show(args[0])
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

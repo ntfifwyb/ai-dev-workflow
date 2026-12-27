@@ -1,0 +1,723 @@
+#!/usr/bin/env python3
+"""handoff: keep each project's Next session prompt on disk, so /clear never loses it.
+
+Per project, outside the repos (so saving is never a commit), keyed by the origin remote:
+  ~/.claude/handoffs/<owner>/<repo>.md        the next task only: short, and shown to
+                                              every new session in the repo
+  ~/.claude/handoffs/<owner>/<repo>.later.md  every task after that, one "- " line each;
+                                              never shown, read only to pick the next task;
+                                              one that can't be done unattended starts
+                                              "- [needs <what>] ..." (autopilot skips it)
+  ~/.claude/handoffs/<owner>/<repo>.night.md  tasks parked until autopilot jobs finish, one
+                                              "- " line each naming its job IDs; shown with
+                                              each job's state, and "ready" once all are done
+
+Usage:
+  handoff path   print the handoff file for the current repo
+  handoff later  print the later file for the current repo
+  handoff night  print the night file (tasks waiting on autopilot jobs) for the current repo
+  handoff save   save the handoff for the current repo from stdin, after checking it:
+                 Project/Goal/State/Done when lines, at most 20 lines and 2,500
+                 characters, no Later section (those go in the later file)
+  handoff check  check the later and night files for the current repo: list each line no
+                 reader would see or read as meant (a '- ' line, a '[needs <what>]' tag first
+                 on it, full job IDs) and exit 1 if any; run it after editing either file.
+                 The session-start hook and autopilot's screen and log flag the same lines
+  handoff list   list every saved handoff, oldest first
+  handoff setup OWNER/REPO
+                 share the handoffs between machines through that private GitHub repo
+                 (once per machine; refuses a public repo, and files that differ)
+  handoff sync   exchange handoffs and later files with the other machines: commit, rebase,
+                 push. Run by `save`, by `hook` (session start) and, with --if-changed, by
+                 a Stop hook, so edits and deletions made by hand travel too. Night files
+                 stay local: autopilot's jobs are this machine's.
+  handoff hook   SessionStart hook (reads the hook JSON on stdin): in a repo with a
+                 saved handoff, hand it to Claude and tell the user; outside a repo
+                 (e.g. ~/organizations), list the projects with a recent one.
+                 With CLAUDE_AUTOPILOT=1 (bin/autopilot), Claude follows it unattended.
+                 Also from bin/jobs.py: in a repo, its autopilot jobs that finished since
+                 the handoff was saved (or in the last 3 days, without one) and those still
+                 pending. And the night file, each task marked ready or waiting by its jobs.
+                 Once sync is set up, it also moves Claude Code's auto memory into the
+                 synced folder (see "Auto memory" below), between pulling and pushing.
+
+Auto memory: each project's ~/.claude/projects/<folder>/memory becomes a link to
+~/.claude/handoffs/memory/<key>, so memories sync with the handoffs, and a repo's clones
+and worktrees (autopilot's included) share one memory. <key> is owner/repo for a repo,
+_home/<path> for another folder under ~ (_home for ~ itself); folders elsewhere (/tmp) keep
+their own. A memory found in a project folder is moved in; a file that differs from the
+synced one is kept beside it as <name>.<machine>.md, and the session is told to merge them.
+"""
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path.home() / ".claude" / "handoffs"
+REQUIRED = ("Project:", "Goal:", "State:", "Done when:")
+MAX_LINES, MAX_CHARS = 20, 2500
+RECENT_DAYS = 14
+JOBS_RECENT_DAYS = 3        # without a handoff, finished autopilot jobs this recent are shown
+
+
+def jobs():
+    """bin/jobs.py as a module, or None if it can't load (it must never break the hook)."""
+    try:
+        from importlib.machinery import SourceFileLoader
+        import importlib.util
+        loader = SourceFileLoader("jobs", str(Path(__file__).resolve().parent / "jobs.py"))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("jobs", loader))
+        loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+def jobs_note(top, path):
+    """(note, any finished) on the repo's autopilot jobs: finished since the handoff was saved,
+    and pending; ('', False) if none."""
+    jq = jobs()
+    if not jq:
+        return "", False
+    since = path.stat().st_mtime if path.exists() else time.time() - JOBS_RECENT_DAYS * 86400
+    try:
+        return jq.repo_note(top, since), bool(jq.finished_jobs(top, since))
+    except Exception:
+        return "", False
+
+
+def git(cwd, *args):
+    try:
+        out = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=2)
+        return out.stdout.strip() if out.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def repo_key(cwd):
+    """owner/repo from the origin remote, else the repo folder's name; None outside git."""
+    top = git(cwd, "rev-parse", "--show-toplevel")
+    if not top:
+        return None
+    url = git(cwd, "remote", "get-url", "origin")
+    m = re.search(r"[:/]([^/:]+)/([^/]+?)(?:\.git)?/?$", url)
+    return f"{m.group(1)}/{m.group(2)}" if m else f"local/{Path(top).name}"
+
+
+# --- Sync between machines: ROOT is itself a git repo, once `handoff setup` has made it one.
+
+NET_SECONDS = 6   # per network call: an offline machine must not hold a session up
+EXCLUDE = "*.night.md\n*.tmp\n"
+ATTRIBUTES = "*.later.md merge=union\nmemory/**/MEMORY.md merge=union\n"   # both machines' new lines are kept
+
+
+def rgit(*args, timeout=NET_SECONDS):
+    """git in ROOT; a timeout is a failure like any other."""
+    try:
+        return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True,
+                              timeout=timeout, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    except subprocess.TimeoutExpired as e:
+        return subprocess.CompletedProcess(e.cmd, 124, "", f"timed out after {timeout} s")
+
+
+def unsynced():
+    """Anything here that isn't on the remote-tracking branch?"""
+    return bool(rgit("status", "--porcelain").stdout.strip()
+                or rgit("rev-list", "origin/main..HEAD").stdout.strip())
+
+
+def ensure_attributes():
+    """Repos set up before a line was added to ATTRIBUTES get it too."""
+    p = ROOT / ".gitattributes"
+    have = p.read_text().splitlines() if p.exists() else []
+    if missing := [l for l in ATTRIBUTES.splitlines() if l not in have]:
+        p.write_text("".join(l + "\n" for l in have + missing))
+
+
+def commit_local():
+    ensure_attributes()
+    rgit("add", "-A")
+    if rgit("diff", "--cached", "--quiet").returncode == 1:
+        rgit("commit", "-q", "--no-verify", "-m", f"handoffs from {os.uname().nodename}")
+
+
+def stamp(names):
+    """Files a pull brought get their commit's time: ages and job notes go by mtime."""
+    for name in names:
+        when = name and rgit("log", "-1", "--format=%at", "--", name).stdout.strip()
+        if when:
+            os.utime(ROOT / name, (int(when), int(when)))
+
+
+def sync(if_changed=False):
+    """'' when synced (or not set up), else why not. Local files are never lost: a conflict
+    leaves them as they were, committed here and not pushed."""
+    if not (ROOT / ".git").is_dir():
+        return ""
+    with open(ROOT / ".git" / "handoff.lock", "w") as lock:
+        for _ in range(20):   # another session's sync takes seconds at most
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                time.sleep(0.2)
+        else:
+            return "another sync is running"
+        if if_changed and not unsynced():
+            return ""
+        commit_local()
+        if (r := rgit("fetch", "-q", "origin", "main")).returncode:
+            return f"offline? {r.stderr.strip()[:200]}"
+        old = rgit("rev-parse", "HEAD").stdout.strip()
+        # --autostash: recall's index writes digests here while this runs (both are SessionStart hooks)
+        if (r := rgit("rebase", "-q", "--autostash", "origin/main")).returncode:
+            files = rgit("diff", "--name-only", "--diff-filter=U").stdout.split()
+            rgit("rebase", "--abort")
+            if not files:   # git refused before merging anything: not two machines' versions
+                return f"not synced: {(r.stderr.strip() or r.stdout.strip())[:200]}"
+            return (f"conflict: {', '.join(files)} changed on two machines. In {ROOT}, "
+                    "compare HEAD with origin/main, keep the right text, then git rebase and `handoff sync`")
+        if rgit("rev-parse", "HEAD").stdout.strip() != old:
+            stamp(rgit("diff", "--name-only", "--diff-filter=d", "-z", old, "HEAD").stdout.split("\0"))
+        if rgit("rev-list", "origin/main..HEAD").stdout.strip():
+            if (r := rgit("push", "-q", "origin", "HEAD:main")).returncode:
+                return f"not pushed: {r.stderr.strip()[:200]}"
+    return ""
+
+
+def setup(remote):
+    if (ROOT / ".git").exists():
+        sys.exit(f"handoff: {ROOT} is already set up")
+    if Path(remote).is_dir():   # a bare repo on a drive
+        url = remote
+    else:
+        r = subprocess.run(["gh", "repo", "view", remote, "--json", "visibility", "-q", ".visibility"],
+                           capture_output=True, text=True)
+        if r.stdout.strip() != "PRIVATE":
+            sys.exit(f"handoff: {remote} must be an existing private repo: {r.stdout.strip() or r.stderr.strip()}")
+        url = f"https://github.com/{remote}.git"
+    ROOT.mkdir(parents=True, exist_ok=True)
+    rgit("init", "-q", "-b", "main")
+    try:
+        rgit("remote", "add", "origin", url)
+        (ROOT / ".git" / "info").mkdir(exist_ok=True)
+        (ROOT / ".git" / "info" / "exclude").write_text(EXCLUDE)
+        if (r := rgit("fetch", "-q", "origin", timeout=60)).returncode:
+            raise SystemExit(f"handoff: {r.stderr.strip()}")
+        if rgit("rev-parse", "-q", "--verify", "origin/main").returncode == 0:
+            theirs = rgit("ls-tree", "-r", "-z", "--name-only", "origin/main").stdout.split("\0")
+            differ = [n for n in theirs if n and (ROOT / n).exists()
+                      and (ROOT / n).read_text() != rgit("show", f"origin/main:{n}").stdout]
+            if differ:
+                raise SystemExit("handoff: not set up, these differ from the other machine's (make them "
+                                 "the same, or move yours away): " + ", ".join(differ))
+            rgit("reset", "-q", "origin/main")
+            missing = [n for n in theirs if n and not (ROOT / n).exists()]
+            if missing:
+                rgit("checkout", "-q", "--", *missing)
+                stamp(missing)
+        else:
+            (ROOT / ".gitattributes").write_text(ATTRIBUTES)
+            commit_local()
+            if (r := rgit("push", "-q", "origin", "HEAD:main", timeout=60)).returncode:
+                raise SystemExit(f"handoff: {r.stderr.strip()}")
+            rgit("fetch", "-q", "origin")
+    except BaseException:
+        shutil.rmtree(ROOT / ".git")   # made just above; the handoffs themselves stay
+        raise
+    if why := sync():
+        sys.exit(f"handoff: set up, but not synced: {why}")
+    print(f"handoff: {ROOT} now syncs with {remote}")
+
+
+# --- Auto memory (see the docstring): linked into ROOT, so sync carries it.
+
+PROJECTS = Path.home() / ".claude" / "projects"
+MEMORY = ROOT / "memory"
+
+
+def project_dir(path):
+    """Claude Code's folder for a working directory: each character but A-Z, a-z, 0-9 is '-'."""
+    return PROJECTS / re.sub(r"[^A-Za-z0-9]", "-", str(path))
+
+
+def memory_key(cwd):
+    """owner/repo in a repo, _home/<path> elsewhere under ~, None outside ~."""
+    if key := repo_key(cwd):
+        return key
+    try:
+        rel = Path(cwd).resolve().relative_to(Path.home().resolve())
+    except ValueError:
+        return None
+    return str(Path("_home") / rel) if rel.parts else "_home"
+
+
+def transcript_cwd(folder):
+    """The working directory a project folder's sessions ran in, from its newest transcript."""
+    for t in sorted(folder.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
+        with open(t, errors="replace") as f:
+            for _, line in zip(range(200), f):
+                try:
+                    if cwd := json.loads(line).get("cwd"):
+                        return cwd
+                except (ValueError, AttributeError):
+                    pass
+    return None
+
+
+def merge_into(src, dest):
+    """Move src's entries into dest. Returns the names kept beside a different synced copy."""
+    kept = []
+    for f in sorted(src.iterdir()):
+        d = dest / f.name
+        if not d.exists():
+            shutil.move(f, d)
+        elif f.is_file() and d.is_file() and f.read_bytes() == d.read_bytes():
+            f.unlink()
+        elif f.name == "MEMORY.md" and d.is_file():   # the index: add the lines it lacks
+            have = d.read_text().splitlines()
+            extra = [l for l in f.read_text().splitlines() if l.strip() and l not in have]
+            if extra:
+                d.write_text(d.read_text().rstrip("\n") + "\n" + "\n".join(extra) + "\n")
+            f.unlink()
+        else:
+            alt = dest / f"{f.stem}.{os.uname().nodename}{f.suffix}"
+            n = 2
+            while alt.exists():
+                alt, n = dest / f"{f.stem}.{os.uname().nodename}-{n}{f.suffix}", n + 1
+            shutil.move(f, alt)
+            kept.append(f"{d.relative_to(MEMORY)} (yours: {alt.name})")
+    src.rmdir()
+    return kept
+
+
+def link_memory(folder, key):
+    link, store = folder / "memory", MEMORY / key
+    store.mkdir(parents=True, exist_ok=True)
+    if link.is_symlink():
+        target = Path(os.path.realpath(link))
+        if target == Path(os.path.realpath(store)):
+            return []
+        if link.exists() and MEMORY.resolve() not in target.parents:
+            return []   # a link someone else made: theirs to keep
+        link.unlink()
+    kept = merge_into(link, store) if link.is_dir() else []
+    folder.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(store, target_is_directory=True)
+    return kept
+
+
+def adopt_memory(cwd):
+    """Link this session's memory and any project folder still keeping its own. Returns the
+    files kept beside a different synced copy."""
+    if not (ROOT / ".git").is_dir():
+        return []
+    folders = {}
+    if key := memory_key(cwd):
+        top = git(cwd, "rev-parse", "--show-toplevel")
+        for p in {cwd, top or cwd}:
+            folders[project_dir(p)] = key
+    for d in sorted(PROJECTS.iterdir()) if PROJECTS.is_dir() else []:
+        m = d / "memory"
+        if d in folders or m.is_symlink() or not m.is_dir():
+            continue
+        where = transcript_cwd(d)
+        if where and Path(where).is_dir() and (key := memory_key(where)):
+            folders[d] = key
+    kept = []
+    for d, key in folders.items():
+        kept += link_memory(d, key)
+    return kept
+
+
+def later_path(path):
+    return path.with_name(path.stem + ".later.md")
+
+
+def night_path(path):
+    return path.with_name(path.stem + ".night.md")
+
+
+JOB_ID = re.compile(r"\b\d{4}-\d{2}-\d{2}-\d{3}-[A-Za-z0-9_.-]*[A-Za-z0-9]")
+NEAR_JOB_ID = re.compile(r"\b\d{4}-\d+-\d+-\d+[A-Za-z0-9_.-]*")   # a job ID with a digit too few or many
+
+
+def night_line(line):
+    """(is a task, its job IDs, problem or '') for one night-file line: the one parser of the
+    night file, behind both `handoff check` and the readers. A task is a '- ' line naming each
+    job it waits on by its full ID; a line that is neither that, blank nor a '#' heading is
+    flagged (no reader sees it), as is a task naming no job (it could never be ready)."""
+    if not line.strip() or line.startswith("#"):
+        return False, [], ""
+    if not line.startswith("- "):
+        return False, [], "not a '- ' line, so no reader sees it"
+    ids = JOB_ID.findall(line)
+    bad = [t for t in (m.rstrip(".-_") for m in NEAR_JOB_ID.findall(line)) if not JOB_ID.fullmatch(t)]
+    if bad:
+        return True, ids, f"'{bad[0]}' isn't a job ID (YYYY-MM-DD-NNN-name, as `autopilot add` prints it)"
+    if not ids:
+        return True, ids, "names no job ID (YYYY-MM-DD-NNN-name), so it can never be ready"
+    return True, ids, ""
+
+
+def night_tasks(path):
+    """[(line, state)] for the night file's tasks: state is 'ready' when every job it names is
+    done, 'failed: IDs' when one failed, 'malformed: why' when night_line flags it (fix the
+    line), else 'waiting: IDs' (unknown IDs count as waiting)."""
+    p = night_path(path)
+    if not p.exists():
+        return []
+    jq = jobs()
+    out = []
+    for line in p.read_text().splitlines():
+        task, ids, problem = night_line(line)
+        if not task:
+            continue
+        if problem:
+            out.append((line, f"malformed: {problem}"))
+            continue
+        states = {}
+        for job in ids:
+            found = jq.find(job) if jq else None
+            states[job] = found.parent.name if found else "unknown"
+        failed = [j for j, s in states.items() if s == "failed"]
+        waiting = [j for j, s in states.items() if s not in ("done", "failed")]
+        state = (f"failed: {', '.join(failed)}" if failed else
+                 f"waiting: {', '.join(waiting)}" if waiting else "ready")
+        out.append((line, state))
+    return out
+
+
+def night_note(path, autopilot=False):
+    """(context, number ready) about the night file, or ('', 0) when it is empty."""
+    tasks = night_tasks(path)
+    if not tasks:
+        return "", 0
+    ready = sum(s == "ready" for _, s in tasks)
+    lines = "\n".join(f"{l}  [{s}]" for l, s in tasks)
+    head = f"Tasks parked until their autopilot jobs finish ({night_path(path)}):\n{lines}\n"
+    if autopilot:   # a session once stopped here, as if the night file were all there was
+        return (head + "Take the ready and failed ones you can do without the owner (a failed one "
+                "needs its log read; a PR's failed local-ci job, a fix on its branch and a new push) and remove each line once done. Leave waiting ones alone. A repo has at most one open PR: "
+                "if one of your PRs still waits on its checks (you just pushed a fix), end the session there, with no new task. The night file "
+                "is extra work, never the end of the session: after it, or if nothing in it can be "
+                "done, go on with the handoff, or with the next later task you can do without the "
+                "owner."), ready
+    return (head + "A ready task's jobs are all done: offer it alongside the handoff's task, and remove "
+            "its line once taken. A failed one needs its log read. Leave waiting ones alone (their jobs run "
+            "before autopilot's next session): never wait for them, work on a task that needs none."), ready
+
+
+def later_text(path):
+    p = later_path(path)
+    return p.read_text() if p.exists() else ""
+
+
+def later_items(path):
+    return count_later(later_text(path))
+
+
+# A later task that can't be done unattended says what it needs, first thing on its line:
+# "- [needs the app running] screenshots ...". An untagged one is work any session can take.
+NEEDS = re.compile(r"- \[needs\b\s*:?\s*([^\]]*)\]", re.I)
+NEAR_NEEDS = re.compile(r"[\[(]\s*needs?\b\s*:?\s*([^\])]*)[\])]", re.I)   # [need x], (needs x), mid-line
+SHOWN_OPEN = 12   # untagged later tasks listed to an unattended session; the rest are counted
+
+
+def later_line(line):
+    """(is a task, what it needs or '', problem or '') for one later-file line: the one parser
+    of the later file, behind both `handoff check` and the readers. A task is a '- ' line; it
+    waits for the owner when it starts '- [needs <what>]'. A tag spelled otherwise ('[need x]',
+    '(needs x)', or later on the line) still counts as one, as skipping a task is safer than
+    taking one that needs the owner, but is flagged; so is a line no reader sees."""
+    if not line.strip() or line.startswith("#"):
+        return False, "", ""
+    if not line.startswith("- "):
+        return False, "", "not a '- ' line, so no reader sees it"
+    if m := NEEDS.match(line):
+        return (True, m.group(1).strip(), "") if m.group(1).strip() else \
+            (True, "?", "an empty [needs] tag: say what it needs")
+    if m := NEAR_NEEDS.search(line):
+        return True, m.group(1).strip() or "?", ("a needs tag is written '- [needs <what>] task', "
+                                                 "first thing on the line")
+    return True, "", ""
+
+
+def count_later(text):
+    return sum(later_line(l)[0] for l in (text or "").splitlines())
+
+
+def open_later(text):
+    """The later file's tasks with no '[needs <what>]' tag: those an unattended session can do."""
+    return [l for l in (text or "").splitlines() if (t := later_line(l))[0] and not t[1]]
+
+
+BLOCKED_LIKE = re.compile(r"[\s>*_-]*(?:\*\*)?blocked\b(?:\s*\([^)]*\))?(?:\*\*)?\s*:(?:\*\*)?\s*(.*)", re.I)
+
+
+def blocked_line(line):
+    """(question or None, problem or '') for one line: the one parser of a 'Blocked:' line, behind
+    `handoff save`, the readers and a session's last reply. 'Blocked: <question>' at the start of
+    the line is the form; '**Blocked:**', '- blocked:', 'Blocked (date):' still block (a stop
+    nobody sees is worse than a stop) but are flagged, as is one with no question."""
+    if not (m := BLOCKED_LIKE.fullmatch(line.rstrip())):
+        return None, ""
+    q = m.group(1).replace("**", "").strip()
+    if not q:
+        return "(no question given)", "an empty Blocked line: write the question for the owner"
+    if not line.startswith("Blocked: "):
+        return q, f"write it 'Blocked: {q[:40]}…' at the start of the line"
+    return q, ""
+
+
+def blocked(text):
+    return next((q for l in (text or "").splitlines() if (q := blocked_line(l)[0])), "")
+
+
+def file_problems(path):
+    """['later file line 3: why', ...]: what later_line and night_line flag in the repo's files."""
+    out = []
+    for name, p, parse in (("later", later_path(path), later_line), ("night", night_path(path), night_line)):
+        if p.exists():
+            out += [f"{name} file line {i}: {problem}: {l.strip()[:60]}"
+                    for i, l in enumerate(p.read_text().splitlines(), 1) if (problem := parse(l)[-1])]
+    return out
+
+
+def saved():
+    return sorted((p for p in ROOT.glob("*/*.md") if not p.name.endswith((".later.md", ".night.md"))),
+                  key=lambda p: p.stat().st_mtime)
+
+
+def days_old(path):
+    return int((time.time() - path.stat().st_mtime) // 86400)
+
+
+def age(path):
+    days = days_old(path)
+    return "today" if days == 0 else "1 day ago" if days == 1 else f"{days} days ago"
+
+
+def problems(text):
+    """Why a handoff can't be saved; empty when it can."""
+    lines = [l for l in text.splitlines() if l.strip()]
+    # "State (2026-10-31):" counts as a State line.
+    out = [f"no '{f}' line" for f in REQUIRED
+           if not any(re.match(re.escape(f[:-1]) + r"\b[^:]*:", l) for l in lines)]
+    if any(re.match(r"\s*Later\b", l) for l in lines):
+        out.append("a Later section: put those tasks in the later file (`handoff later`), one '- ' line each")
+    if len(lines) > MAX_LINES:
+        out.append(f"{len(lines)} lines (at most {MAX_LINES})")
+    if len(text) > MAX_CHARS:
+        out.append(f"{len(text)} characters (at most {MAX_CHARS}): point at the repo instead of copying from it")
+    out += [f"a Blocked line to fix ({problem})" for l in lines if (problem := blocked_line(l)[1])]
+    return out
+
+
+def save(path, text):
+    if bad := problems(text):
+        sys.exit("handoff: not saved, it has " + "; ".join(bad) + ".")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(text.rstrip() + "\n")
+    tmp.replace(path)
+    print(path)
+
+
+def open_tasks(tasks):
+    """What an unattended session with no handoff is told to do with the untagged later tasks.
+    A session once read 35 later tasks, called the open-ended ones 'speculative' and stopped
+    with all of them undone, blaming the job queue: so they are named here, and autopilot checks."""
+    if not tasks:
+        return ("Every later task is tagged '[needs <what>]': none can be done unattended. After "
+                "any ready night task, end your reply with a last line 'Blocked: <why nothing can be "
+                "done now>' and end. Don't save it as a handoff: autopilot shows that line as the "
+                "reason it stopped.")
+    shown = "\n".join(tasks[:SHOWN_OPEN])
+    more = f"\n(and {len(tasks) - SHOWN_OPEN} more untagged in the later file)" if len(tasks) > SHOWN_OPEN else ""
+    return (f"These {len(tasks)} later task(s) carry no '[needs <what>]' tag, so they are yours to do "
+            f"unattended:\n{shown}{more}\nTake the first one that is useful now: remove it from the later "
+            "file, save it as the handoff with `handoff save` (the handoff skill), and follow it. "
+            "Open-ended work (reverse engineering, an investigation, setting up a measurement) counts: do "
+            "what you can and record what you found. Pending autopilot jobs block only the night file's "
+            "tasks, never these. If one truly needs what you can't do unattended (the owner's decision, "
+            "a program running on the desktop, a job's result), tag its line in the later file, e.g. "
+            "'- [needs the app running] ...', and take the next. Never end with nothing done while an "
+            "untagged task remains: autopilot checks, and sends the repo to a stronger model with "
+            "those tasks named.")
+
+
+def repo_context(key, path):
+    """(context for Claude, message for the user) in a repo, or None when there's nothing to show."""
+    autopilot = os.environ.get("CLAUDE_AUTOPILOT") == "1"
+    n = later_items(path)
+    later = f"{n} later task(s) are in {later_path(path)}; read that file only to pick the next task."
+    unattended = ("You are running unattended (autopilot): nobody will answer questions. Decide "
+                  "mid-build choices yourself; none waits for a review. You can't use sudo: a task that needs it gets a '[needs sudo]' tag. "
+                  "If you reach a decision only the owner can make (irreversible, outside the repo, "
+                  "spending money), save the handoff with a 'Blocked: <the question>' line and end. "
+                  "First run `git status` and `git worktree list`: an earlier session may have been "
+                  "stopped mid-task (uncommitted changes, a feature branch, an open PR of yours); carry "
+                  "that work on, or record it in the handoff, and never discard it. Never deploy to "
+                  "production or change production data (migrations included), and don't merge where "
+                  "the repo's CLAUDE.md has a deploy or a production step follow the merge: stop at the "
+                  "ready PR and save the handoff with a 'Blocked:' line asking the owner to merge and "
+                  "deploy it. Autopilot counts commits as progress and stops a repo after a few sessions "
+                  "in a row without one: if you are stuck, say why in a 'Blocked:' line rather than "
+                  "retrying.")
+    if not path.exists():
+        if not n:
+            return None
+        if autopilot:
+            return (f"No current handoff for {key}. {n} later task(s) are in {later_path(path)}. "
+                    + unattended + " " + open_tasks(open_later(later_text(path))), "")
+        return (f"No current handoff for {key}. {later} If the user asks what's next, offer them.",
+                f"📌 {key}: no current handoff, {n} later task(s).")
+    text = path.read_text()
+    question = blocked(text)
+    head = f"A saved handoff for {key} ({age(path)}) is at {path}:\n\n{text}\n\n" + (later if n else "")
+    finish = ("When its task is done, save the next one with `handoff save` (the handoff skill): "
+              "take it from the later file and remove it there; delete the handoff if nothing is left."
+              + (" Unattended, take an untagged line (a '[needs <what>]' one waits for the owner)."
+                 if autopilot else ""))
+    if autopilot:
+        if question:
+            return (head + "\n\nThis handoff is blocked on a question for the owner. You are running "
+                    "unattended: do nothing and end the session.", "")
+        return (head + "\n\n" + unattended + " Follow the handoff now without asking. " + finish, "")
+    if question:
+        ask = (f"It is blocked on a question for the user: {question} Ask it first; once answered, "
+               "remove the Blocked line and follow the handoff.")
+        return head + "\n\n" + ask + " " + finish, f"📌 {key} is waiting on you: {question}"
+    return (head + "\n\nBefore anything else, show the user its Goal line and ask whether to continue "
+            "with it or do something else. If they continue, follow it. " + finish,
+            f"📌 Saved handoff for {key} ({age(path)}). Say \"continue\" to pick it up.")
+
+
+def add(text, more, sep="\n\n"):
+    """text and more joined by sep, either one alone when the other is empty."""
+    return f"{text}{sep}{more}" if text and more else text or more
+
+
+def hook_output(cwd):
+    """(context, message) for this session's start; empty strings for nothing."""
+    key = repo_key(cwd)
+
+    if key:
+        path = ROOT / f"{key}.md"
+        context, message = repo_context(key, path) or ("", "")
+        night, ready = night_note(path, os.environ.get("CLAUDE_AUTOPILOT") == "1")
+        context = add(context, night)
+        if ready and not os.environ.get("CLAUDE_AUTOPILOT"):
+            message = add(message, f"🌙 {ready} parked task(s) ready.", " ")
+        if bad := file_problems(path):
+            context = add(context, "These lines in the later or night file aren't read as meant; "
+                          "fix them (`handoff check` shows what is left):\n" + "\n".join(bad))
+        note, finished = jobs_note(git(cwd, "rev-parse", "--show-toplevel"), path)
+        context = add(context, note)
+        if note and finished and not os.environ.get("CLAUDE_AUTOPILOT"):
+            message = add(message, "🌙 Job results for this repo.", " ")
+    else:
+        files = saved()
+        recent = [p for p in files if days_old(p) <= RECENT_DAYS]
+        older = len(files) - len(recent)
+        if not files:
+            return "", ""
+        lines = [f"- {p.parent.name}/{p.stem} ({age(p)})" + (" — blocked on a question" if blocked(p.read_text()) else "")
+                 for p in recent]
+        more = f"\n{older} older handoff(s) not listed (`handoff list` shows all)." if older else ""
+        context = "Projects with a recent saved handoff (oldest first):\n" + "\n".join(lines) + more + \
+            "\nIf the user asks what to work on, offer these; each file is under " + str(ROOT) + "."
+        message = "📌 Saved handoffs: " + ", ".join(f"{p.stem} ({age(p)})" for p in recent) + \
+            (f" (+{older} older)" if older else "")
+
+    return context, message
+
+
+def hook():
+    try:
+        event = json.load(sys.stdin)
+    except Exception:
+        event = {}
+    cwd = event.get("cwd") or os.getcwd()
+    why = sync()   # first, so memory moved in below meets the other machine's copy, not a conflict
+    try:
+        kept = adopt_memory(cwd)
+    except Exception as e:   # memory stays where it was; the handoff still shows
+        kept, why_memory = [], str(e)
+    else:
+        why_memory = ""
+    why = sync(if_changed=True) or why
+    context, message = hook_output(cwd)
+    if kept:
+        context = add(context, "Auto memory moved into the synced folder; these differ from the "
+                      f"other machine's copy, both kept, in {MEMORY}: " + "; ".join(kept) +
+                      ". Merge each pair into the synced file, delete yours, and fix MEMORY.md.")
+        message = add(message, f"🧠 {len(kept)} memory file(s) to merge", "\n")
+    if why_memory:
+        context = add(context, f"Auto memory not linked: {why_memory}. Tell the user.")
+        message = add(message, f"⚠️ Memory not linked: {why_memory}", "\n")
+    if why.startswith("conflict"):   # being offline is normal; two versions need a person
+        context = add(context, f"Handoff sync: {why}. Tell the user.")
+        message = add(message, f"⚠️ Handoff sync {why}", "\n")
+    if not context:
+        return
+    out = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
+    if message:
+        out["systemMessage"] = message
+    print(json.dumps(out))
+
+
+def current():
+    key = repo_key(os.getcwd())
+    if not key:
+        sys.exit("handoff: not in a git repository")
+    return ROOT / f"{key}.md"
+
+
+def main():
+    if sys.argv[1:2] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        sys.exit(0)
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "hook":
+        try:
+            hook()
+        except Exception as e:  # a broken hook must never block a session
+            print(f"handoff hook: {e}", file=sys.stderr)
+    elif cmd in ("path", "later", "night"):
+        print({"path": Path, "later": later_path, "night": night_path}[cmd](current()))
+    elif cmd == "save":
+        save(current(), sys.stdin.read())
+        if why := sync():
+            print(f"handoff: saved here, not synced: {why}", file=sys.stderr)
+    elif cmd == "setup" and len(sys.argv) == 3:
+        setup(sys.argv[2])
+    elif cmd == "sync":
+        quiet = "--if-changed" in sys.argv[2:]
+        try:
+            why = sync(if_changed=quiet)
+        except Exception as e:
+            why = str(e)
+        if why and not quiet:   # the Stop hook stays silent; the next session start reports conflicts
+            sys.exit(f"handoff: {why}")
+    elif cmd == "check":
+        if bad := file_problems(current()):
+            sys.exit("handoff: fix these lines:\n" + "\n".join(bad))
+    elif cmd == "list":
+        for p in saved():
+            text = p.read_text()
+            goal = next((l for l in text.splitlines() if l.startswith("Goal:")), "")
+            flags = (" [blocked]" if blocked(text) else "") + (f" (+{later_items(p)} later)" if later_items(p) else "")
+            print(f"{p.parent.name}/{p.stem}  ({age(p)}){flags}  {goal}")
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

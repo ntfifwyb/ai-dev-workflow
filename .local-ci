@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Checks for ai-dev-workflow: scripts compile, skills have valid frontmatter, tests pass.
+set -euo pipefail
+
+echo "== python scripts compile"
+for f in bin/handoff bin/recall bin/autopilot bin/backlog bin/statusline bin/machine-guard bin/rules-hook bin/jobs.py bin/autopilotlib/*.py install; do python3 -m py_compile "$f"; done
+
+echo "== shell scripts parse"
+for f in bin/local-ci templates/project-backlog/.local-ci; do
+	if grep -q bash <<<"$(head -1 "$f")"; then bash -n "$f"; fi
+done
+
+echo "== shellcheck"
+if command -v shellcheck >/dev/null; then
+	shellcheck bin/local-ci templates/project-backlog/.local-ci .local-ci
+else
+	echo "NOT RUN: shellcheck isn't installed"
+fi
+
+echo "== skills have name and description"
+for f in skills/*/SKILL.md; do
+	dir=$(basename "$(dirname "$f")")
+	[ "$(head -1 "$f")" = '---' ] || { echo "$f: no frontmatter"; exit 1; }
+	grep -qx "name: $dir" "$f" || { echo "$f: name must be $dir"; exit 1; }
+	grep -q '^description: .\+' "$f" || { echo "$f: no description"; exit 1; }
+done
+
+echo "== tests"
+python3 -m unittest discover -s tests -q
+
+echo "== mods"
+for d in mods/*/; do claude plugin validate "$d" >/dev/null; claude plugin test "$d"; done

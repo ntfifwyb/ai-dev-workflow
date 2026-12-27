@@ -1,0 +1,438 @@
+#!/usr/bin/env python3
+r"""machine-guard: keep heavy jobs (builds, tests, benchmarks) from crashing the machine, and
+keep a crash from repeating.
+
+WSL keeps Linux's disk in a file (ext4.vhdx) on the Windows drive, and it grows as builds
+write. When C: fills up, WSL dies mid-write: files are left empty (git objects included),
+and a resumed Claude session reruns the same build and crashes again, in a loop. On Linux
+without WSL a full disk doesn't kill the machine, but it still breaks builds and git, and
+low memory or a power cut can still cut a job off: the same guard and crash report apply.
+
+  machine-guard run [--label TEXT] -- CMD...
+        Runs CMD unless a watched drive has under MIN GB free, or a crash hasn't been
+        acknowledged. While it runs, stops it (its whole process group) if a drive drops
+        under STOP GB. A marker file records the job while it runs, so a restart (of WSL or
+        the PC) that cuts it off is noticed afterwards. Exit 75 when it refuses or stops the job.
+        Under CLEAN GB free (by default always), it first deletes stale build output (see
+        `clean`), so builds don't pile up until the drive is nearly full.
+        Every job leaves one line in history.jsonl (see below), refused ones too.
+  machine-guard clean [--dry-run]
+        Deletes Cargo build folders (named target*, holding Cargo's CACHEDIR.TAG) unused for
+        STALE days, or over MAX GB and unused for 6 hours: in each repo, in worktrees, in
+        ~/.<project>, and the Windows ones under %USERPROFILE%\.<project>. They rebuild on the
+        next build. Never the current folder's, nor one a running program was started from.
+  machine-guard check    free space and unacknowledged crashes; exit 1 if anything is wrong
+  machine-guard ack      acknowledge the crashes (after telling the user), so jobs run again
+  machine-guard hook     SessionStart hook: tells Claude this machine's specs, and about a
+                         crash or a low disk
+
+Settings (environment): MACHINE_GUARD_PATHS (default "/ ~ /mnt/c"; one drive counts once),
+MACHINE_GUARD_MIN_GB (5), MACHINE_GUARD_STOP_GB (2), MACHINE_GUARD_CLEAN_GB (inf: always; 0:
+never), MACHINE_GUARD_STALE_DAYS (3), MACHINE_GUARD_MAX_GB (10),
+MACHINE_GUARD_BUILD_GLOBS (where build folders are looked for), MACHINE_GUARD_POLL seconds
+(5), MACHINE_GUARD_DIR (~/.cache/machine-guard).
+
+History: MACHINE_GUARD_DIR/history.jsonl, one JSON object per job, appended when it ends:
+  {"id": "<start epoch>-<pid>", "label", "cwd", "started": UTC "YYYY-MM-DDTHH:MM:SSZ",
+   "seconds": run time or null, "outcome", "exit": exit code or null}
+outcome: ok, failed (non-zero exit), refused (never started: low disk or an unacknowledged
+crash), stopped (low disk mid-run), interrupted (Ctrl+C, SIGTERM), crashed (cut off by a
+restart; logged once, when first noticed) or killed (the guard itself was killed). Kept
+forever: a line is ~200 bytes.
+
+Deleting inside WSL frees space on C: only if WSL's disk is sparse
+(`wsl --manage Ubuntu --set-sparse true`); folders on /mnt/c free it directly.
+"""
+import glob
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+REFUSED = 75  # EX_TEMPFAIL: not a failure of the job itself
+
+
+def env_float(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+STATE = Path(os.environ.get("MACHINE_GUARD_DIR") or Path.home() / ".cache" / "machine-guard")
+RUNNING = STATE / "running"
+HISTORY = STATE / "history.jsonl"
+PATHS = os.environ.get("MACHINE_GUARD_PATHS", "/ ~ /mnt/c").split()
+MIN_GB = env_float("MACHINE_GUARD_MIN_GB", 5)
+STOP_GB = env_float("MACHINE_GUARD_STOP_GB", 2)
+POLL = env_float("MACHINE_GUARD_POLL", 5)
+CLEAN_GB = env_float("MACHINE_GUARD_CLEAN_GB", "inf")
+STALE_DAYS = env_float("MACHINE_GUARD_STALE_DAYS", 3)
+MAX_GB = env_float("MACHINE_GUARD_MAX_GB", 10)
+MAX_IDLE_HOURS = 6  # how long a folder over MAX_GB must be unused
+BUILD_GLOBS = os.environ.get("MACHINE_GUARD_BUILD_GLOBS", " ".join([
+    "~/organizations/*/*/target*",      # each repo's own build
+    "~/.cache/claude-worktrees/*/target*",  # worktrees' own builds
+    "~/.cache/claude-worktrees/*target*",   # build folders shared by worktrees
+    "~/.[!.]*/target*",                 # a project's work folder, ~/.<project>/target-bench
+    "/mnt/c/Users/*/.*/target*",        # Windows builds, %USERPROFILE%\.<project>\target-msvc
+])).split()
+
+
+def boot_id():
+    """Changes whenever the WSL VM (or Linux) restarts."""
+    if os.environ.get("MACHINE_GUARD_BOOT_ID"):
+        return os.environ["MACHINE_GUARD_BOOT_ID"]
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return "unknown"
+
+
+def free_gb():
+    out, seen = {}, set()
+    for p in PATHS:
+        p = os.path.expanduser(p)
+        try:
+            dev = os.stat(p).st_dev
+            if dev not in seen:
+                out[p] = shutil.disk_usage(p).free / 1e9
+            seen.add(dev)
+        except OSError:
+            pass  # not mounted here (e.g. no /mnt/c outside WSL)
+    return out
+
+
+def low(limit):
+    return {p: f for p, f in free_gb().items() if f < limit}
+
+
+def drives(free, form="{} {:.1f} GB"):
+    return ", ".join(form.format(p, f) for p, f in free.items())
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def utc(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def log(job, outcome, seconds=None, code=None):
+    """Appends one finished job to the history. Never fails the job over it."""
+    t0 = job.get("t0")
+    event = {"id": f"{int(t0)}-{job.get('pid')}" if t0 else f"{job.get('started')}-{job.get('pid')}",
+             "label": job.get("label"), "cwd": job.get("cwd"),
+             "started": utc(t0) if t0 else None,
+             "seconds": round(seconds, 1) if seconds is not None else None,
+             "outcome": outcome, "exit": code}
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        with open(HISTORY, "a") as f:
+            f.write(json.dumps(event) + "\n")
+    except OSError as e:
+        print(f"machine-guard: couldn't write the history: {e}", file=sys.stderr)
+
+
+def crashes():
+    """Jobs cut off by a restart: markers from an earlier boot, logged once as crashed.
+    Markers from this boot whose process is gone (killed outright) are logged and removed."""
+    found = []
+    for m in sorted(RUNNING.glob("*.json")) if RUNNING.is_dir() else []:
+        try:
+            job = json.loads(m.read_text())
+        except (OSError, ValueError):
+            job = {"boot": "?", "label": m.name, "cwd": "?", "started": "?"}
+        if job.get("boot") != boot_id():
+            if not job.get("logged"):
+                log(job, "crashed")
+                job["logged"] = True
+                try:
+                    m.write_text(json.dumps(job))
+                except OSError:
+                    pass
+            found.append((m, job))
+        elif not alive(int(job.get("pid", 0) or 0)):
+            log(job, "killed")
+            m.unlink(missing_ok=True)
+    return found
+
+
+def crash_report(found):
+    jobs = "\n".join(f"- {j.get('label')} (in {j.get('cwd')}, started {j.get('started')})"
+                     for _, j in found)
+    return (f"The machine restarted while these heavy jobs were running, so they were cut off:\n{jobs}\n"
+            f"Free space now: {drives(free_gb())}. The usual causes are a drive filling up (under "
+            "WSL, its disk file grows on C:) and low memory.")
+
+
+def build_dirs():
+    """Cargo build folders: Cargo writes CACHEDIR.TAG at the root of every target dir."""
+    found = set()
+    for pattern in BUILD_GLOBS:
+        for d in glob.glob(os.path.expanduser(pattern)):
+            if os.path.isdir(d) and not os.path.islink(d) and os.path.isfile(os.path.join(d, "CACHEDIR.TAG")):
+                found.add(os.path.realpath(d))
+    return sorted(found)
+
+
+def last_used(d):
+    """When a build last touched it: the newest folder in its top three levels. (Cargo's lock
+    files aren't enough: newer ones keep the time they were made.)"""
+    times = [os.path.getmtime(d)]
+    levels = [os.path.join(d, *["*"] * n) for n in (1, 2, 3)]
+    dirs = [p for level in levels for p in glob.glob(level) if os.path.isdir(p)]
+    for p in dirs + glob.glob(os.path.join(d, "*", ".cargo-lock")):
+        try:
+            times.append(os.path.getmtime(p))
+        except OSError:
+            pass
+    return max(times)
+
+
+def size_gb(d):
+    total = 0
+    for root, _, files in os.walk(d):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(root, f)).st_size
+            except OSError:
+                pass
+    return total / 1e9
+
+
+def running_programs():
+    """The files this user's running programs were started from (a long test, a benchmark)."""
+    found = []
+    for link in glob.glob("/proc/[0-9]*/exe"):
+        try:
+            found.append(os.readlink(link))
+        except OSError:
+            pass  # gone, or another user's
+    return found
+
+
+def clean(dry_run=False):
+    """Deletes stale and oversized idle build folders, oldest first, except the current
+    folder's and ones in use. Returns GB."""
+    here = os.path.realpath(os.getcwd())
+    now, programs = time.time(), running_programs()
+    stale = sorted((last_used(d), d) for d in build_dirs())
+    freed = 0.0
+    for used, d in stale:
+        project = os.path.dirname(d)
+        idle = now - used
+        if idle < min(MAX_IDLE_HOURS * 3600, STALE_DAYS * 86400):
+            continue
+        # A shared build folder's parent is no project, only the place they're kept in.
+        if os.path.basename(d).startswith("target") and (here + os.sep).startswith(project + os.sep):
+            continue
+        if any(p.startswith(d + os.sep) for p in programs):
+            continue
+        gb = size_gb(d)
+        if idle < STALE_DAYS * 86400 and gb <= MAX_GB:
+            continue
+        print(f"machine-guard: {'would delete' if dry_run else 'deleting'} {d} "
+              f"({gb:.1f} GB, unused for {idle / 86400:.1f} days)", file=sys.stderr)
+        if not dry_run:
+            shutil.rmtree(d, ignore_errors=True)
+        freed += gb
+    return freed
+
+
+def refuse(msg):
+    print(f"machine-guard: {msg}", file=sys.stderr)
+    return REFUSED
+
+
+def run(label, cmd):
+    job = {"boot": boot_id(), "pid": os.getpid(), "label": label, "cwd": os.getcwd(),
+           "started": time.strftime("%Y-%m-%d %H:%M:%S"), "t0": time.time()}
+    found = crashes()
+    if found:
+        log(job, "refused", 0)
+        return refuse(crash_report(found) + "\nNot starting anything heavy until the user knows: "
+                      "tell them, then `machine-guard ack`.")
+    if low(CLEAN_GB):
+        freed = clean()
+        if freed:
+            print(f"machine-guard: freed {freed:.1f} GB of stale build output", file=sys.stderr)
+    short = low(MIN_GB)
+    if short:
+        log(job, "refused", 0)
+        return refuse(f"not starting {label!r}: under {MIN_GB:g} GB free on "
+                      f"{drives(short, "{} ({:.1f} GB)")}. Free some space first (a full drive crashes WSL).")
+    RUNNING.mkdir(parents=True, exist_ok=True)
+    marker = RUNNING / f"{os.getpid()}.json"
+    marker.write_text(json.dumps(job))
+    outcome, code = "interrupted", None
+    try:
+        proc = subprocess.Popen(cmd, start_new_session=True)
+    except OSError as e:
+        marker.unlink(missing_ok=True)
+        log(job, "failed", 0, 127)
+        print(f"machine-guard: can't run {label!r}: {e}", file=sys.stderr)
+        return 127
+
+    def stop(sig=signal.SIGTERM):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            return
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+
+    # Stopping the guard (Ctrl+C, systemd) stops the job too: it runs in its own group.
+    def on_signal(signum, _frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, on_signal)
+    try:
+        while True:
+            try:
+                code = proc.wait(timeout=POLL)
+                outcome = "ok" if code == 0 else "failed"
+                return code
+            except subprocess.TimeoutExpired:
+                short = low(STOP_GB)
+                if short:
+                    stop()
+                    outcome, code = "stopped", proc.returncode
+                    return refuse(f"stopped {label!r}: free space fell under {STOP_GB:g} GB on "
+                                  f"{drives(short, "{} ({:.1f} GB)")}, before WSL could crash. Free some space, then rerun.")
+    except KeyboardInterrupt:
+        stop()
+        code = proc.returncode
+        return 130
+    finally:
+        marker.unlink(missing_ok=True)
+        log(job, outcome, time.time() - job["t0"], code)
+
+
+def check():
+    print(f"free: {drives(free_gb())} (refuses under {MIN_GB:g} GB, stops under {STOP_GB:g} GB)")
+    found = crashes()
+    if found:
+        print(crash_report(found) + "\nAcknowledge with `machine-guard ack` once the user knows.")
+    return 1 if found or low(MIN_GB) else 0
+
+
+def ack():
+    found = crashes()
+    for m, j in found:
+        m.unlink(missing_ok=True)
+        print(f"acknowledged: {j.get('label')}")
+    if not found:
+        print("no crashes to acknowledge")
+    return 0
+
+
+def read_text(path):
+    try:
+        return Path(path).read_text()
+    except OSError:
+        return ""
+
+
+def field(text, key, sep):
+    """The value of the first `key<sep>value` line, or ""."""
+    for line in text.splitlines():
+        k, found, v = line.partition(sep)
+        if found and k.strip() == key:
+            return v.strip().strip('"')
+    return ""
+
+
+def machine():
+    """One line on this machine's hardware; what can't be read is left out."""
+    dmi = "/sys/class/dmi/id/"
+    cpu = field(read_text("/proc/cpuinfo"), "model name", ":")
+    mem = field(read_text("/proc/meminfo"), "MemTotal", ":").split()
+    facts = [field(read_text("/etc/os-release"), "PRETTY_NAME", "="),
+             read_text(dmi + "product_family").strip() or read_text(dmi + "product_name").strip(),
+             f"{cpu or 'CPU'}, {os.cpu_count()} threads",
+             f"{int(mem[0]) / 1024 ** 2:.1f} GiB of memory" if mem else ""]
+    try:
+        facts.append(f"/tmp {shutil.disk_usage('/tmp').total / 1024 ** 3:.1f} GiB")
+    except OSError:
+        pass
+    return f"This machine ({os.uname().nodename}): " + "; ".join(f for f in facts if f) + "."
+
+
+def hook():
+    try:
+        json.load(sys.stdin)
+    except Exception:
+        pass
+    found = crashes()
+    short = low(MIN_GB)
+    parts, notes = [machine()], []
+    if found:
+        parts.append(crash_report(found) + "\nBefore anything else, tell the user what was "
+                     "running and the free space, and ask how to proceed. Don't rerun those "
+                     "jobs or start other heavy ones (builds, tests, local-ci) until they "
+                     "answer; then run `machine-guard ack` (until then `machine-guard run` and "
+                     "local-ci refuse). If files were being written, check them first "
+                     "(e.g. `git fsck`: a crash leaves empty git objects).")
+        notes.append(f"⚠️ Crashed during: {', '.join(j.get('label', '?') for _, j in found)}")
+    if short:
+        where = drives(short)
+        parts.append(f"Low disk: {where} free; heavy jobs need {MIN_GB:g} GB and a full drive "
+                     "breaks builds (and crashes WSL). Tell the user before building anything.")
+        notes.append(f"⚠️ Low disk: {where} free")
+    out = {"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                  "additionalContext": "\n\n".join(parts)}}
+    if notes:  # the specs are for Claude only; the user sees just warnings
+        out["systemMessage"] = " · ".join(notes)
+    print(json.dumps(out))
+    return 0
+
+
+def main(argv):
+    if argv[:1] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
+    cmd = argv[0] if argv else ""
+    if cmd == "run":
+        rest, label = argv[1:], None
+        if rest[:1] == ["--label"] and len(rest) >= 2:
+            label, rest = rest[1], rest[2:]
+        if rest[:1] == ["--"]:
+            rest = rest[1:]
+        if not rest:
+            return refuse("usage: machine-guard run [--label TEXT] -- CMD...")
+        return run(label or " ".join(rest), rest)
+    if cmd == "clean":
+        dry = "--dry-run" in argv[1:]
+        freed = clean(dry_run=dry)
+        print(f"{'would free' if dry else 'freed'} {freed:.1f} GB")
+        return 0
+    if cmd == "check":
+        return check()
+    if cmd == "ack":
+        return ack()
+    if cmd == "hook":
+        try:
+            return hook()
+        except Exception as e:  # a broken hook must never block a session
+            print(f"machine-guard hook: {e}", file=sys.stderr)
+            return 0
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

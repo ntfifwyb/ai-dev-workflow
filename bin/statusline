@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""statusline: the Claude Code status line; reads the session's JSON on stdin (https://code.claude.com/docs/en/statusline).
+One line, cut to the terminal's width by dropping the least important parts:
+
+  Opus 5.5 medium · repo main · 84k/150k · 5h 63% · week 22%
+
+Context is measured in tokens, not percent of the window: every turn re-reads all of it, so
+cost follows tokens carried. Yellow at 100k, red at 150k (hand off and /clear). A plan limit
+shows its reset time once it's past 60%. Missing fields are skipped, never shown as zero.
+
+Set as statusLine.command in ~/.claude/settings.json, with refreshInterval 60 (./install does it).
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+GREEN, YELLOW, RED, DIM, RESET = "\033[32m", "\033[33m", "\033[31m", "\033[2m", "\033[0m"
+WARN_TOKENS, HANDOFF_TOKENS = 100_000, 150_000
+
+
+def color(pct, warn, alert):
+    return RED if pct >= alert else YELLOW if pct >= warn else GREEN
+
+
+def tokens(n):
+    return f"{n / 1_000_000:.1f}M" if n >= 1_000_000 else f"{round(n / 1000)}k"
+
+
+def reset_label(epoch, within_day):
+    t = time.localtime(epoch)
+    return time.strftime("%H:%M" if within_day else "%a %H:%M", t)
+
+
+def context_tokens(ctx):
+    """Tokens in the current context, or None. total_input_tokens is a session total,
+    so it's only a last resort; current_usage and the percentage describe this turn."""
+    cur = ctx.get("current_usage")
+    if isinstance(cur, dict):
+        return sum(cur.get(k) or 0 for k in
+                   ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    if ctx.get("used_percentage") is not None:
+        return round(ctx["used_percentage"] * (ctx.get("context_window_size") or 200_000) / 100)
+    return None
+
+
+def branch(cwd):
+    try:
+        out = subprocess.run(["git", "-C", cwd, "branch", "--show-current"],
+                             capture_output=True, text=True, timeout=1)
+        return out.stdout.strip()
+    except Exception:
+        return ""
+
+
+def main():
+    d = json.load(sys.stdin)
+    # (priority, text), in display order; the highest numbers go first when space runs out.
+    segs = []
+
+    model = (d.get("model") or {}).get("display_name") or "?"
+    effort = (d.get("effort") or {}).get("level")
+    cwd = (d.get("workspace") or {}).get("current_dir") or d.get("cwd") or ""
+    where = os.path.basename(cwd) or cwd
+    br = branch(cwd) if cwd else ""
+    segs.append((3, model))
+    if effort:
+        segs.append((6, f"{DIM}{effort}{RESET}"))
+    if where:
+        segs.append((2, where))
+    if br and br != "main":
+        segs.append((5, f"{DIM}{br}{RESET}"))
+
+    used = context_tokens(d.get("context_window") or {})
+    if used is not None:
+        c = color(used, WARN_TOKENS, HANDOFF_TOKENS)
+        segs.append((0, f"{c}{tokens(used)}/{tokens(HANDOFF_TOKENS)}{RESET}"))
+
+    limits = d.get("rate_limits") or {}
+    for key, label, within_day, prio in (("five_hour", "5h", True, 1), ("seven_day", "week", False, 4)):
+        w = limits.get(key) or {}
+        p = w.get("used_percentage")
+        if p is None:
+            continue
+        segs.append((prio, f"{label} {color(p, 60, 85)}{p:.0f}%{RESET}"))
+        if p >= 60 and w.get("resets_at"):
+            segs.append((7, f"{DIM}↻{reset_label(w['resets_at'], within_day)}{RESET}"))
+
+    # Claude Code sets COLUMNS and needs 4 columns spare, or it cuts the line with "…".
+    print(fit(segs, shutil.get_terminal_size((100, 24)).columns - 4))
+
+
+def fit(segs, width):
+    sep = f" {DIM}·{RESET} "
+    while True:
+        line = sep.join(t for _, t in segs)
+        if len(segs) == 1 or len(re.sub(r"\033\[[0-9;]*m", "", line)) <= width:
+            return line
+        segs.remove(max(segs, key=lambda x: x[0]))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        sys.exit(0)
+    try:
+        main()
+    except Exception as e:  # a broken status line must never break the session
+        print(f"statusline: {e}")

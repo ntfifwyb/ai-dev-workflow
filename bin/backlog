@@ -1,0 +1,601 @@
+#!/usr/bin/env python3
+"""backlog: keep briefs for projects that don't exist yet, one folder each.
+
+The backlog is a git repo (by default ~/organizations/project-backlog) with
+projects/<name>/brief.md per project, written from _template/brief.md. A started
+project leaves only started/<name>.md behind: a few lines saying where it went. The new-idea,
+start-project and triage-backlog skills use this for the mechanical parts.
+
+Usage:
+  backlog init [DIR] [--github OWNER/REPO]
+                        create a backlog repo from the toolkit template; with --github,
+                        also create it on GitHub (private, Actions off) and push
+  backlog new NAME [--title TITLE]
+                        create projects/NAME/brief.md from the template
+  backlog set NAME STATUS [--repo OWNER/REPO] [--note TEXT]
+                        change a brief's status, bump updated:, add a Log line
+  backlog start NAME --repo OWNER/REPO
+                        record a ready brief as started (started/NAME.md) and remove
+                        projects/NAME; the repo's docs/BRIEF.md is the spec from then on
+  backlog list [--status STATUS]
+                        one line per brief: status, name, summary
+  backlog path [NAME]   print the backlog root, or a brief's path
+  backlog check [NAME ...]
+                        validate briefs (all by default); exit 1 on any error
+  backlog index [--check]
+                        rebuild the README index; --check fails if it's out of date
+
+The backlog root is $BACKLOG_DIR, else the backlog repo containing the current
+directory, else ~/organizations/project-backlog.
+
+Statuses: idea -> ready -> started, or archived from any of them.
+"""
+import datetime as dt
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+DEFAULT_ROOT = Path.home() / "organizations" / "project-backlog"
+TEMPLATE_REPO = Path(__file__).resolve().parent.parent / "templates" / "project-backlog"
+STATUSES = ["idea", "ready", "started", "archived"]
+TRANSITIONS = {
+    "idea": {"ready", "archived"},
+    "ready": {"idea", "started", "archived"},
+    "started": {"archived"},
+    "archived": {"idea"},
+}
+REQUIRED_FIELDS = ["title", "status", "created", "updated", "owner"]
+NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
+REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
+INDEX_START = "<!-- backlog:index:start -->"
+INDEX_END = "<!-- backlog:index:end -->"
+
+
+class BacklogError(Exception):
+    pass
+
+
+def today():
+    return dt.date.today().isoformat()
+
+
+# ---------- locating the backlog ----------
+
+def is_backlog(path):
+    return (path / "_template" / "brief.md").is_file() and (path / "projects").is_dir()
+
+
+def find_root():
+    env = os.environ.get("BACKLOG_DIR")
+    if env:
+        root = Path(env).expanduser()
+        if not is_backlog(root):
+            raise BacklogError(f"BACKLOG_DIR={env} is not a backlog (no _template/brief.md and projects/)")
+        return root
+    here = Path.cwd().resolve()
+    for p in [here, *here.parents]:
+        if is_backlog(p):
+            return p
+    if is_backlog(DEFAULT_ROOT):
+        return DEFAULT_ROOT
+    raise BacklogError(f"no backlog found; run `backlog init` (default location {DEFAULT_ROOT})")
+
+
+def brief_path(root, name):
+    return root / "projects" / name / "brief.md"
+
+
+def all_names(root):
+    return sorted(p.parent.name for p in (root / "projects").glob("*/brief.md"))
+
+
+def started_path(root, name):
+    return root / "started" / f"{name}.md"
+
+
+def started_names(root):
+    return sorted(p.stem for p in (root / "started").glob("*.md"))
+
+
+def read_started(root, name):
+    """(frontmatter, body) of started/NAME.md."""
+    return split_frontmatter(started_path(root, name).read_text(encoding="utf-8"))
+
+
+# ---------- parsing ----------
+
+def split_frontmatter(text):
+    """(frontmatter dict, body). Supports `key: value` and `key: [a, b]`."""
+    lines = text.split("\n")
+    if not lines or lines[0].strip() != "---":
+        raise BacklogError("no frontmatter (the file must start with ---)")
+    try:
+        end = next(i for i in range(1, len(lines)) if lines[i].strip() == "---")
+    except StopIteration:
+        raise BacklogError("frontmatter is not closed with ---")
+    meta = {}
+    for n, line in enumerate(lines[1:end], start=2):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*):\s*(.*?)\s*$", line)
+        if not m:
+            raise BacklogError(f"frontmatter line {n} is not `key: value`: {line!r}")
+        key, value = m.group(1), m.group(2)
+        if value.startswith("[") and value.endswith("]"):
+            meta[key] = [v.strip().strip("'\"") for v in value[1:-1].split(",") if v.strip()]
+        else:
+            meta[key] = value.strip("'\"")
+    return meta, "\n".join(lines[end + 1:])
+
+
+def strip_comments(text):
+    return re.sub(r"<!--.*?-->", "", text, flags=re.S)
+
+
+def sections(body):
+    """{heading: text} for ## and ### headings (### keyed as 'Parent/Child')."""
+    out, parent, current, buf = {}, None, None, []
+
+    def flush():
+        if current is not None:
+            out[current] = "\n".join(buf)
+
+    for line in strip_comments(body).split("\n"):
+        m2 = re.match(r"^##\s+(.+?)\s*\*?\s*$", line)
+        m3 = re.match(r"^###\s+(.+?)\s*$", line)
+        if m2:
+            flush()
+            parent = current = m2.group(1).rstrip(" *")
+            buf = []
+        elif m3:
+            flush()
+            current = f"{parent}/{m3.group(1)}"
+            buf = []
+        else:
+            buf.append(line)
+    flush()
+    return out
+
+
+def items(text):
+    """List items with real content: [(checked or None, text)]. Empty placeholders are skipped."""
+    found = []
+    for line in (text or "").split("\n"):
+        m = re.match(r"^\s*[-*]\s+(?:\[([ xX])\]\s*)?(.*)$", line)
+        if m and m.group(2).strip():
+            box = m.group(1)
+            found.append((None if box is None else box.lower() == "x", m.group(2).strip()))
+    return found
+
+
+def prose(text):
+    return " ".join(l.strip() for l in (text or "").split("\n") if l.strip())
+
+
+def summary_line(secs, limit=110):
+    s = prose(secs.get("Summary", ""))
+    first = re.split(r"(?<=[.!?])\s", s, maxsplit=1)[0]
+    return first if len(first) <= limit else first[: limit - 1].rstrip() + "…"
+
+
+class Brief:
+    def __init__(self, root, name, text=None):
+        self.name = name
+        self.path = brief_path(root, name)
+        self.text = self.path.read_text(encoding="utf-8") if text is None else text
+        self.meta, self.body = split_frontmatter(self.text)
+        self.secs = sections(self.body)
+
+    @property
+    def status(self):
+        return self.meta.get("status", "")
+
+
+# ---------- checking ----------
+
+def is_date(value):
+    try:
+        dt.date.fromisoformat(value)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def check_brief(root, name, text=None):
+    """List of error strings; empty means valid. `text` checks unsaved content."""
+    errors = []
+    if not NAME_RE.match(name):
+        errors.append(f"folder name {name!r} is not lowercase kebab-case")
+    try:
+        b = Brief(root, name, text)
+    except BacklogError as e:
+        return errors + [str(e)]
+    m = b.meta
+    for f in REQUIRED_FIELDS:
+        if not m.get(f):
+            errors.append(f"frontmatter: {f} is missing or empty")
+    if m.get("status") and m["status"] not in STATUSES:
+        errors.append(f"frontmatter: status {m['status']!r} is not one of {', '.join(STATUSES)}")
+    for f in ("created", "updated"):
+        if m.get(f) and not is_date(m[f]):
+            errors.append(f"frontmatter: {f} {m[f]!r} is not a YYYY-MM-DD date")
+    if is_date(m.get("created")) and is_date(m.get("updated")) and m["updated"] < m["created"]:
+        errors.append("frontmatter: updated is before created")
+    if m.get("owner") and not OWNER_RE.match(m["owner"]):
+        errors.append(f"frontmatter: owner {m['owner']!r} is not a GitHub account name")
+    if m.get("repo") and not REPO_RE.match(m["repo"]):
+        errors.append(f"frontmatter: repo {m['repo']!r} is not OWNER/REPO")
+    if m.get("effort") and m["effort"] not in ("S", "M", "L", "XL"):
+        errors.append(f"frontmatter: effort {m['effort']!r} is not S, M, L or XL")
+    if m.get("priority") and m["priority"] not in ("1", "2", "3"):
+        errors.append(f"frontmatter: priority {m['priority']!r} is not 1, 2 or 3 (1 = highest)")
+    for f in ("tags", "stack"):
+        if f in m and not isinstance(m[f], list):
+            errors.append(f"frontmatter: {f} must be a list, like [a, b]")
+    if "{{" in b.text:
+        errors.append("template placeholders ({{...}}) are left in the file")
+
+    status = m.get("status")
+    if status in ("ready", "started"):
+        errors += [f"{status}: {e}" for e in readiness_errors(b)]
+    if status == "started" and not m.get("repo"):
+        errors.append("started: repo is empty (set it to OWNER/REPO)")
+    if status == "archived" and not any("archived" in t.lower() for _, t in items(b.secs.get("Log"))):
+        errors.append("archived: add a Log line saying why it was archived")
+    return errors
+
+
+def check_started(root, name):
+    """Errors in started/NAME.md, the record a started project leaves behind."""
+    errors = []
+    if not NAME_RE.match(name):
+        errors.append(f"file name {name!r} is not lowercase kebab-case")
+    try:
+        meta, body = read_started(root, name)
+    except BacklogError as e:
+        return errors + [str(e)]
+    if not REPO_RE.match(meta.get("repo") or ""):
+        errors.append("frontmatter: repo is missing or not OWNER/REPO")
+    for f in ("created", "started"):
+        if not is_date(meta.get(f)):
+            errors.append(f"frontmatter: {f} is missing or not a YYYY-MM-DD date")
+    if not prose(body):
+        errors.append("no summary line")
+    if brief_path(root, name).exists():
+        errors.append(f"projects/{name}/brief.md still exists; a started project leaves the backlog")
+    return errors
+
+
+def readiness_errors(b):
+    s = b.secs
+    errors = []
+    for heading in ("Summary", "Problem"):
+        if not prose(s.get(heading)):
+            errors.append(f"## {heading} is empty")
+    if not items(s.get("Success criteria")):
+        errors.append("## Success criteria has no criteria")
+    if not items(s.get("Scope/Must (MVP)")):
+        errors.append("## Scope / ### Must (MVP) has no items")
+    if "Open questions" not in s:
+        errors.append("## Open questions section is missing")
+    for checked, text in items(s.get("Open questions")):
+        if checked is False:
+            errors.append(f"open question not answered: {text}")
+    return errors
+
+
+# ---------- index ----------
+
+def render_index(root):
+    briefs = []
+    for name in all_names(root):
+        try:
+            briefs.append(Brief(root, name))
+        except BacklogError:
+            continue
+    started = []
+    for name in started_names(root):
+        try:
+            meta, body = read_started(root, name)
+        except BacklogError:
+            continue
+        started.append((name, meta, prose(body.strip().split("\n\n")[0])))
+    if not briefs and not started:
+        return "_No projects yet._"
+    order = {s: i for i, s in enumerate(["ready", "idea", "started", "archived"])}
+    out = []
+    statuses = {b.status for b in briefs} | ({"started"} if started else set())
+    for status in sorted(statuses, key=lambda s: order.get(s, 99)):
+        group = [b for b in briefs if b.status == status]
+        group.sort(key=lambda b: (b.meta.get("priority") or "9", b.name))
+        if status == "started":
+            out.append(f"### Started ({len(group) + len(started)})\n")
+            out.append("| Project | Repo | Summary | Started |\n|---|---|---|---|")
+            for name, meta, summ in started:
+                repo = meta.get("repo") or ""
+                summ = summ.replace("|", "\\|")
+                out.append(f"| [{name}](started/{name}.md) | [{repo}](https://github.com/{repo}) "
+                           f"| {summ} | {meta.get('started', '')} |")
+        else:
+            out.append(f"### {status.capitalize()} ({len(group)})\n")
+            out.append("| Project | Summary | Tags | Pri | Effort | Updated |\n|---|---|---|---|---|---|")
+        for b in group:
+            link = f"[{b.name}](projects/{b.name}/brief.md)"
+            summ = summary_line(b.secs).replace("|", "\\|") or "_(no summary)_"
+            if status == "started":
+                repo = b.meta.get("repo") or ""
+                repo_link = f"[{repo}](https://github.com/{repo})" if repo else ""
+                out.append(f"| {link} | {repo_link} | {summ} | {b.meta.get('updated', '')} |")
+            else:
+                tags = ", ".join(b.meta.get("tags") or [])
+                out.append(
+                    f"| {link} | {summ} | {tags} | {b.meta.get('priority') or ''} "
+                    f"| {b.meta.get('effort') or ''} | {b.meta.get('updated', '')} |"
+                )
+        out.append("")
+    return "\n".join(out).rstrip()
+
+
+def replace_index(readme_text, index):
+    if INDEX_START not in readme_text or INDEX_END not in readme_text:
+        raise BacklogError(f"README.md has no {INDEX_START} … {INDEX_END} markers")
+    before, rest = readme_text.split(INDEX_START, 1)
+    _, after = rest.split(INDEX_END, 1)
+    return f"{before}{INDEX_START}\n{index}\n{INDEX_END}{after}"
+
+
+# ---------- editing ----------
+
+def set_field(text, key, value):
+    """Replace key's line inside the frontmatter only."""
+    lines = text.split("\n")
+    end = next(i for i in range(1, len(lines)) if lines[i].strip() == "---")
+    for i in range(1, end):
+        if re.match(rf"^{re.escape(key)}:", lines[i]):
+            lines[i] = f"{key}: {value}".rstrip()
+            return "\n".join(lines)
+    lines.insert(end, f"{key}: {value}".rstrip())
+    return "\n".join(lines)
+
+
+def add_log_line(text, line):
+    m = re.search(r"^## Log[^\n]*\n", text, flags=re.M)
+    entry = f"- {today()}: {line}"
+    if not m:
+        return text.rstrip("\n") + f"\n\n## Log\n\n{entry}\n"
+    nxt = re.search(r"^## ", text[m.end():], flags=re.M)
+    end = m.end() + nxt.start() if nxt else len(text)
+    section = text[m.end():end].rstrip("\n")
+    return text[: m.end()] + section + f"\n{entry}\n" + ("\n" + text[end:] if nxt else "")
+
+
+# ---------- commands ----------
+
+def take_option(args, flag, valid, needs):
+    """Remove `flag VALUE` from args and return VALUE; None without the flag."""
+    if flag not in args:
+        return None
+    i = args.index(flag)
+    if i + 1 >= len(args) or not valid(args[i + 1]):
+        raise BacklogError(f"{flag} needs {needs}")
+    value = args.pop(i + 1)
+    del args[i]
+    return value
+
+
+def cmd_init(args):
+    github = take_option(args, "--github", REPO_RE.match, "OWNER/REPO")
+    target = Path(args[0]).expanduser() if args else DEFAULT_ROOT
+    if target.exists() and any(target.iterdir()):
+        raise BacklogError(f"{target} exists and isn't empty")
+    if not TEMPLATE_REPO.is_dir():
+        raise BacklogError(f"template not found at {TEMPLATE_REPO}")
+    shutil.copytree(TEMPLATE_REPO, target, dirs_exist_ok=True)
+    for d in ("projects", "started"):
+        (target / d).mkdir(exist_ok=True)
+        (target / d / ".gitkeep").touch()
+    (target / ".local-ci").chmod(0o755)
+    run = lambda *c: subprocess.run(c, cwd=target, check=True)
+    run("git", "init", "-q", "-b", "main")
+    run("git", "add", "-A")
+    run("git", "commit", "-q", "-m", "Backlog: scaffold from ai-dev-workflow")
+    print(f"backlog: created {target}")
+    if github:
+        run("gh", "repo", "create", github, "--private", "--source", ".", "--remote", "origin", "--push")
+        run("gh", "api", "-X", "PUT", f"repos/{github}/actions/permissions", "-F", "enabled=false")
+        print(f"backlog: pushed to https://github.com/{github} (private, Actions off)")
+
+
+def cmd_new(args):
+    if not args:
+        raise BacklogError("usage: backlog new NAME [--title TITLE]")
+    name, title = args[0], None
+    if "--title" in args:
+        i = args.index("--title")
+        title = " ".join(args[i + 1 :]).strip() or None
+    if not NAME_RE.match(name):
+        raise BacklogError(f"{name!r} is not lowercase kebab-case (e.g. shared-shopping-list)")
+    root = find_root()
+    path = brief_path(root, name)
+    if path.exists():
+        raise BacklogError(f"{path} already exists")
+    title = title or " ".join(w.capitalize() if i == 0 else w for i, w in enumerate(name.split("-")))
+    text = (root / "_template" / "brief.md").read_text(encoding="utf-8")
+    text = text.replace("{{title}}", title).replace("{{date}}", today())
+    (path.parent / "refs").mkdir(parents=True)
+    (path.parent / "refs" / ".gitkeep").touch()
+    path.write_text(text, encoding="utf-8")
+    print(path)
+
+
+def cmd_set(args):
+    opts = {"--repo": None, "--note": None}
+    rest = []
+    i = 0
+    while i < len(args):
+        if args[i] in opts and i + 1 < len(args):
+            opts[args[i]] = args[i + 1]
+            i += 2
+        else:
+            rest.append(args[i])
+            i += 1
+    if len(rest) != 2:
+        raise BacklogError("usage: backlog set NAME STATUS [--repo OWNER/REPO] [--note TEXT]")
+    name, status = rest
+    if status not in STATUSES:
+        raise BacklogError(f"status must be one of {', '.join(STATUSES)}")
+    root = find_root()
+    b = Brief(root, name)
+    old = b.status
+    if status != old and status not in TRANSITIONS.get(old, set()):
+        allowed = ", ".join(sorted(TRANSITIONS.get(old, set()))) or "nothing"
+        raise BacklogError(f"can't go from {old} to {status} (from {old}: {allowed})")
+    if status == "archived" and not opts["--note"]:
+        raise BacklogError("archiving needs --note with the reason")
+    if opts["--repo"] and not REPO_RE.match(opts["--repo"]):
+        raise BacklogError("--repo must be OWNER/REPO")
+    text = set_field(b.text, "status", status)
+    text = set_field(text, "updated", today())
+    if opts["--repo"]:
+        text = set_field(text, "repo", opts["--repo"])
+    line = f"{old} → {status}" if status != old else "updated"
+    if status == "started" and opts["--repo"]:
+        line += f", repo {opts['--repo']}"
+    if status == "archived":
+        line = f"archived: {opts['--note']}"
+    elif opts["--note"]:
+        line += f": {opts['--note']}"
+    text = add_log_line(text, line)
+    # Validate the result before writing, so a bad transition never lands on disk.
+    errors = check_brief(root, name, text)
+    if errors:
+        raise BacklogError(f"{name} can't be {status} yet:\n  " + "\n  ".join(errors))
+    b.path.write_text(text, encoding="utf-8")
+    print(f"{name}: {line}")
+
+
+def cmd_start(args):
+    if len(args) != 3 or args[1] != "--repo" or not REPO_RE.match(args[2]):
+        raise BacklogError("usage: backlog start NAME --repo OWNER/REPO")
+    name, repo = args[0], args[2]
+    root = find_root()
+    b = Brief(root, name)
+    if b.status != "ready":
+        raise BacklogError(f"{name} is {b.status or 'without a status'}; only a ready brief can start")
+    errors = check_brief(root, name)
+    if errors:
+        raise BacklogError(f"{name} isn't valid:\n  " + "\n  ".join(errors))
+    record = started_path(root, name)
+    if record.exists():
+        raise BacklogError(f"{record} already exists")
+    record.parent.mkdir(exist_ok=True)
+    record.write_text(
+        f"---\ntitle: {b.meta.get('title') or name}\nrepo: {repo}\n"
+        f"created: {b.meta.get('created')}\nstarted: {today()}\n---\n\n"
+        f"{summary_line(b.secs, 300)}\n\nSpec: `docs/BRIEF.md` in "
+        f"[{repo}](https://github.com/{repo}).\n",
+        encoding="utf-8",
+    )
+    shutil.rmtree(b.path.parent)
+    print(f"{name}: started as {repo}; recorded in started/{name}.md")
+
+
+def cmd_list(args):
+    want = take_option(args, "--status", STATUSES.__contains__, f"one of {', '.join(STATUSES)}")
+    root = find_root()
+    for name in all_names(root):
+        try:
+            b = Brief(root, name)
+        except BacklogError as e:
+            print(f"{'?':9} {name}  ({e})")
+            continue
+        if want and b.status != want:
+            continue
+        print(f"{b.status:9} {name}  {summary_line(b.secs, 80)}")
+    if want in (None, "started"):
+        for name in started_names(root):
+            meta, _ = read_started(root, name)
+            print(f"{'started':9} {name}  → {meta.get('repo', '?')} ({meta.get('started', '?')})")
+
+
+def cmd_path(args):
+    root = find_root()
+    print(brief_path(root, args[0]) if args else root)
+
+
+def report(what, errors):
+    """Print what's errors, if any; 1 when there were some."""
+    if errors:
+        print(f"✗ {what}\n" + "\n".join(f"    {e}" for e in errors))
+    return int(bool(errors))
+
+
+def cmd_check(args):
+    root = find_root()
+    names = args or all_names(root)
+    bad = 0
+    for name in names:
+        if not brief_path(root, name).is_file():
+            print(f"✗ {name}: no projects/{name}/brief.md")
+            bad += 1
+            continue
+        bad += report(name, check_brief(root, name))
+    # Folders without a brief are probably a mistake.
+    for d in sorted((root / "projects").iterdir()):
+        if d.is_dir() and not (d / "brief.md").exists() and not args:
+            print(f"✗ {d.name}: folder has no brief.md")
+            bad += 1
+    started = [] if args else started_names(root)
+    for name in started:
+        bad += report(f"started/{name}.md", check_started(root, name))
+    print(f"backlog: {len(names)} brief(s), {len(started)} started, {bad} with errors")
+    return 1 if bad else 0
+
+
+def cmd_index(args):
+    root = find_root()
+    readme = root / "README.md"
+    current = readme.read_text(encoding="utf-8")
+    updated = replace_index(current, render_index(root))
+    if "--check" in args:
+        print("backlog: README index " + ("is current" if updated == current
+                                         else "is out of date; run `backlog index`"))
+        return int(updated != current)
+    if updated != current:
+        readme.write_text(updated, encoding="utf-8")
+    print("backlog: README index " + ("already current" if updated == current else "rebuilt"))
+    return 0
+
+
+COMMANDS = {
+    "init": cmd_init,
+    "new": cmd_new,
+    "set": cmd_set,
+    "start": cmd_start,
+    "list": cmd_list,
+    "path": cmd_path,
+    "check": cmd_check,
+    "index": cmd_index,
+}
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help") or argv[0] not in COMMANDS:
+        print(__doc__.strip())
+        return 0 if argv and argv[0] in ("-h", "--help", "help") else 2
+    try:
+        return COMMANDS[argv[0]](list(argv[1:])) or 0
+    except BacklogError as e:
+        print(f"backlog: {e}", file=sys.stderr)
+        return 1
+    except subprocess.CalledProcessError as e:
+        print(f"backlog: command failed: {' '.join(map(str, e.cmd))}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

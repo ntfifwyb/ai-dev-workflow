@@ -1,0 +1,39 @@
+# project-backlog
+
+Projects I haven't started yet, one brief each. A brief is a spec written so that
+starting the project later takes one sentence: "start <name> from the backlog".
+
+## How it works
+
+1. **Capture**: `/new-idea` (or `backlog new <name>`) creates `projects/<name>/brief.md`
+   from the template. Status `idea`: rough is fine.
+2. **Refine**: fill in the brief until `backlog check` accepts it as `ready` (success
+   criteria, an MVP, every open question answered).
+3. **Start**: `/start-project <name>` creates the repo, copies the brief in as its spec,
+   records the decisions, writes the first handoff, and removes the brief from here.
+4. **Archive**: ideas I drop stay here as `archived`, with the reason in their Log.
+5. **Triage**: `/triage-backlog` now and then: stale ideas, gaps, overlaps, what to start next.
+
+Statuses: `idea` → `ready`, or `archived` from either. A started project leaves the
+backlog; only `started/<name>.md` (a few lines: repo, dates, summary) stays, as history.
+
+## Layout
+
+```
+projects/<name>/
+  brief.md   the spec (frontmatter + sections; see _template/brief.md)
+  refs/      material the project needs: links, PDFs, screenshots, sample data
+  notes.md   loose thinking, not instructions (optional)
+started/<name>.md   what a started project leaves behind: repo, dates, one-line summary
+_template/   brief.md (the template) and EXAMPLE.md (a finished brief)
+```
+
+`<name>` is the future repo name: lowercase, kebab-case, the full name, no abbreviations.
+
+## Index
+
+Rebuilt by `backlog index`; don't edit by hand.
+
+<!-- backlog:index:start -->
+_No projects yet._
+<!-- backlog:index:end -->
