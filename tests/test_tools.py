@@ -42,11 +42,11 @@ class StatuslineTest(unittest.TestCase):
         self.assertNotIn("handoff", out)
 
     def test_narrow_terminals_drop_the_least_important_parts(self):
-        d = {"model": {"display_name": "Opus 5.5"}, "effort": {"level": "medium"}, "cwd": "/nowhere/toolbox",
+        d = {"model": {"display_name": "Opus 5.5"}, "effort": {"level": "medium"}, "cwd": "/nowhere/repo",
              "context_window": {"used_percentage": 8.4, "context_window_size": 1_000_000},
              "rate_limits": {"five_hour": {"used_percentage": 63}, "seven_day": {"used_percentage": 22}}}
-        self.assertEqual(statusline(d).strip(), "Opus 5.5 · medium · toolbox · 84k/150k · 5h 63% · week 22%")
-        self.assertEqual(statusline(d, 50).strip(), "Opus 5.5 · toolbox · 84k/150k · 5h 63%")
+        self.assertEqual(statusline(d).strip(), "Opus 5.5 · medium · repo · 84k/150k · 5h 63% · week 22%")
+        self.assertEqual(statusline(d, 47).strip(), "Opus 5.5 · repo · 84k/150k · 5h 63%")
         self.assertEqual(statusline(d, 30).strip(), "84k/150k · 5h 63%")
         self.assertEqual(statusline(d, 10).strip(), "84k/150k")
 
@@ -100,30 +100,30 @@ class HandoffTest(unittest.TestCase):
         subprocess.run(["git", "-C", self.repo, "remote", "add", "origin", url], check=True)
 
     def test_path_is_keyed_by_the_origin_remote(self):
-        for url in ("git@github.com:acme/widget.git", "https://github.com/acme/widget",
-                    "https://github.com/acme/widget.git/"):
+        for url in ("git@github.com:org/repo.git", "https://github.com/org/repo",
+                    "https://github.com/org/repo.git/"):
             with self.subTest(url=url):
                 subprocess.run(["git", "-C", self.repo, "remote", "remove", "origin"],
                                capture_output=True)
                 self.remote(url)
                 self.assertEqual(self.handoff("path").stdout.strip(),
-                                 f"{self.home}/.claude/handoffs/acme/widget.md")
+                                 f"{self.home}/.claude/handoffs/org/repo.md")
 
     def test_repo_without_remote_uses_its_folder_name(self):
         self.assertEqual(self.handoff("path").stdout.strip(),
                          f"{self.home}/.claude/handoffs/local/repo.md")
 
     def test_hook_hands_the_saved_prompt_to_claude(self):
-        self.remote("git@github.com:acme/widget.git")
-        saved = self.home / ".claude" / "handoffs" / "acme" / "widget.md"
+        self.remote("git@github.com:org/repo.git")
+        saved = self.home / ".claude" / "handoffs" / "org" / "repo.md"
         saved.parent.mkdir(parents=True)
-        saved.write_text("Goal: ship the widget\n")
+        saved.write_text("Goal: ship the feature\n")
         out = json.loads(self.handoff("hook", stdin=json.dumps({"cwd": str(self.repo)})).stdout)
-        self.assertIn("Goal: ship the widget", out["hookSpecificOutput"]["additionalContext"])
-        self.assertIn("acme/widget (today)", out["systemMessage"])
+        self.assertIn("Goal: ship the feature", out["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("org/repo (today)", out["systemMessage"])
 
     def test_hook_is_silent_without_a_handoff(self):
-        self.remote("git@github.com:acme/widget.git")
+        self.remote("git@github.com:org/repo.git")
         r = self.handoff("hook", stdin=json.dumps({"cwd": str(self.repo)}))
         self.assertEqual((r.returncode, r.stdout), (0, ""))
 
@@ -135,15 +135,15 @@ class HandoffTest(unittest.TestCase):
         return json.loads(r.stdout)
 
     def test_save_writes_a_short_handoff(self):
-        self.remote("git@github.com:acme/widget.git")
+        self.remote("git@github.com:org/repo.git")
         r = self.handoff("save", stdin=self.GOOD.replace("State:", "State (2026-10-31):"))
         self.assertEqual(r.returncode, 0, r.stderr)
         r = self.handoff("save", stdin=self.GOOD)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((self.home / ".claude/handoffs/acme/widget.md").read_text(), self.GOOD)
+        self.assertEqual((self.home / ".claude/handoffs/org/repo.md").read_text(), self.GOOD)
 
     def test_save_refuses_later_sections_long_text_and_missing_fields(self):
-        self.remote("git@github.com:acme/widget.git")
+        self.remote("git@github.com:org/repo.git")
         cases = {
             "Later section": self.GOOD + "\nLater:\n- more\n",
             "lines": self.GOOD + "".join(f"Note {i}\n" for i in range(17)),
@@ -155,20 +155,20 @@ class HandoffTest(unittest.TestCase):
                 r = self.handoff("save", stdin=text)
                 self.assertEqual(r.returncode, 1)
                 self.assertIn(why, r.stderr)
-        self.assertFalse((self.home / ".claude/handoffs/acme/widget.md").exists())
+        self.assertFalse((self.home / ".claude/handoffs/org/repo.md").exists())
 
     def test_save_refuses_a_drifted_blocked_line(self):
-        self.remote("git@github.com:acme/widget.git")
+        self.remote("git@github.com:org/repo.git")
         for line, why in (("**Blocked:** which size?", "write it 'Blocked: which size?…' at the start of the line"),
                           ("Blocked:", "an empty Blocked line")):
             with self.subTest(line=line):
                 r = self.handoff("save", stdin=self.GOOD + line + "\n")
                 self.assertEqual(r.returncode, 1)
                 self.assertIn(f"a Blocked line to fix ({why}", r.stderr)
-        self.assertFalse((self.home / ".claude/handoffs/acme/widget.md").exists())
+        self.assertFalse((self.home / ".claude/handoffs/org/repo.md").exists())
 
     def test_check_and_hook_flag_lines_no_reader_sees(self):
-        self.remote("git@github.com:acme/widget.git")
+        self.remote("git@github.com:org/repo.git")
         self.handoff("save", stdin=self.GOOD)
         later = Path(self.handoff("later").stdout.strip())
         later.write_text("- fine\n- [needs owner] fine\n")
@@ -187,7 +187,7 @@ class HandoffTest(unittest.TestCase):
                       "(`handoff check` shows what is left):\n" + bad, context)
 
     def test_hook_counts_later_tasks_without_showing_them(self):
-        self.remote("git@github.com:acme/widget.git")
+        self.remote("git@github.com:org/repo.git")
         self.handoff("save", stdin=self.GOOD)
         Path(self.handoff("later").stdout.strip()).write_text("- secret task one\n- task two\n")
         context = self.hook_out()["hookSpecificOutput"]["additionalContext"]
@@ -195,17 +195,17 @@ class HandoffTest(unittest.TestCase):
         self.assertNotIn("secret task one", context)
 
     def test_blocked_handoff_asks_the_user_and_stops_autopilot(self):
-        self.remote("git@github.com:acme/widget.git")
+        self.remote("git@github.com:org/repo.git")
         self.handoff("save", stdin=self.GOOD + "Blocked: which disc size?\n")
-        self.assertEqual(self.hook_out()["systemMessage"], "📌 acme/widget is waiting on you: which disc size?")
+        self.assertEqual(self.hook_out()["systemMessage"], "📌 org/repo is waiting on you: which disc size?")
         auto = self.hook_out({"CLAUDE_AUTOPILOT": "1"})
         self.assertIn("do nothing and end", auto["hookSpecificOutput"]["additionalContext"])
 
     def test_autopilot_takes_a_later_task_when_no_handoff_is_left(self):
-        self.remote("git@github.com:acme/widget.git")
+        self.remote("git@github.com:org/repo.git")
         self.handoff("save", stdin=self.GOOD)
         Path(self.handoff("later").stdout.strip()).write_text("- task one\n")
-        (self.home / ".claude/handoffs/acme/widget.md").unlink()
+        (self.home / ".claude/handoffs/org/repo.md").unlink()
         out = self.hook_out({"CLAUDE_AUTOPILOT": "1"})
         context = out["hookSpecificOutput"]["additionalContext"]
         self.assertIn("These 1 later task(s) carry no '[needs <what>]' tag, so they are yours to do unattended:\n- task one\nTake the first one", context)
@@ -216,7 +216,7 @@ class HandoffTest(unittest.TestCase):
     def test_autopilot_is_shown_the_untagged_later_tasks_only(self):
         # A real stop: 35 later tasks were only counted, and the session
         # called the doable ones speculative. Untagged tasks are now named; tagged ones aren't.
-        self.remote("git@github.com:acme/widget.git")
+        self.remote("git@github.com:org/repo.git")
         later = Path(self.handoff("later").stdout.strip())
         later.parent.mkdir(parents=True, exist_ok=True)
         later.write_text("- [needs the app running] screenshots of the menu\n- Parser: the nested case\n"
@@ -239,7 +239,7 @@ class HandoffTest(unittest.TestCase):
         self.assertIn("Don't save it as a handoff", context)
 
     def test_autopilot_follows_without_asking(self):
-        self.remote("git@github.com:acme/widget.git")
+        self.remote("git@github.com:org/repo.git")
         self.handoff("save", stdin=self.GOOD)
         out = self.hook_out({"CLAUDE_AUTOPILOT": "1"})
         context = out["hookSpecificOutput"]["additionalContext"]
@@ -317,7 +317,7 @@ class HandoffTest(unittest.TestCase):
         self.assertNotIn("systemMessage", out)
 
     def test_outside_a_repo_old_handoffs_are_only_counted(self):
-        base = self.home / ".claude/handoffs/acme"
+        base = self.home / ".claude/handoffs/org"
         base.mkdir(parents=True)
         (base / "fresh.md").write_text(self.GOOD)
         (base / "fresh.later.md").write_text("- x\n")
@@ -348,7 +348,7 @@ class HandoffSyncTest(unittest.TestCase):
         return self.tmp / pc / ".claude" / "handoffs"
 
     def write(self, pc, name, text):
-        p = self.root(pc) / "acme" / name
+        p = self.root(pc) / "org" / name
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text)
         return p
@@ -358,7 +358,7 @@ class HandoffSyncTest(unittest.TestCase):
         repo = home / "w"
         if not repo.exists():
             subprocess.run(["git", "init", "-q", repo], check=True)
-            subprocess.run(["git", "-C", repo, "remote", "add", "origin", "https://github.com/acme/w"], check=True)
+            subprocess.run(["git", "-C", repo, "remote", "add", "origin", "https://github.com/org/repo3"], check=True)
         env = {**os.environ, "HOME": str(home), "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
         for k in ("CLAUDE_AUTOPILOT", "AUTOPILOT_DIR"):
@@ -376,22 +376,22 @@ class HandoffSyncTest(unittest.TestCase):
         return json.loads(out) if out else {}
 
     def test_setup_joins_both_machines_files(self):
-        self.write("a", "w.md", self.GOOD)
-        self.write("b", "x.md", self.GOOD)
+        self.write("a", "repo3.md", self.GOOD)
+        self.write("b", "repo2.md", self.GOOD)
         self.both()
         self.run_on("a", "sync")
         for pc in ("a", "b"):
-            self.assertEqual((self.root(pc) / "acme/w.md").read_text(), self.GOOD)
-            self.assertEqual((self.root(pc) / "acme/x.md").read_text(), self.GOOD)
+            self.assertEqual((self.root(pc) / "org/repo3.md").read_text(), self.GOOD)
+            self.assertEqual((self.root(pc) / "org/repo2.md").read_text(), self.GOOD)
 
     def test_setup_refuses_files_that_differ_and_leaves_them(self):
-        self.write("a", "w.md", self.GOOD)
-        self.write("b", "w.md", "mine")
+        self.write("a", "repo3.md", self.GOOD)
+        self.write("b", "repo3.md", "mine")
         self.run_on("a", "setup", str(self.origin))
         r = self.run_on("b", "setup", str(self.origin))
         self.assertEqual(r.returncode, 1)
-        self.assertIn("acme/w.md", r.stderr)
-        self.assertEqual((self.root("b") / "acme/w.md").read_text(), "mine")
+        self.assertIn("org/repo3.md", r.stderr)
+        self.assertEqual((self.root("b") / "org/repo3.md").read_text(), "mine")
         self.assertFalse((self.root("b") / ".git").exists())
 
     def test_a_saved_handoff_is_shown_on_the_other_machine(self):
@@ -401,7 +401,7 @@ class HandoffSyncTest(unittest.TestCase):
 
     def test_pulled_files_keep_their_age(self):
         self.both()
-        self.write("a", "w.md", self.GOOD)
+        self.write("a", "repo3.md", self.GOOD)
         day = str(int(time.time()) - 3 * 86400)
         a = ["git", "-C", self.root("a")]
         subprocess.run([*a, "add", "-A"], check=True)
@@ -414,23 +414,23 @@ class HandoffSyncTest(unittest.TestCase):
         self.both()
         self.run_on("a", "save", stdin=self.GOOD)
         self.run_on("b", "sync")
-        (self.root("a") / "acme/w.md").unlink()
-        self.write("a", "w.later.md", "- one\n")
-        self.write("a", "w.night.md", "- night\n")
+        (self.root("a") / "org/repo3.md").unlink()
+        self.write("a", "repo3.later.md", "- one\n")
+        self.write("a", "repo3.night.md", "- night\n")
         self.run_on("a", "sync", "--if-changed")
         self.run_on("b", "sync")
-        self.assertEqual([p.name for p in (self.root("b") / "acme").iterdir()], ["w.later.md"])
+        self.assertEqual([p.name for p in (self.root("b") / "org").iterdir()], ["repo3.later.md"])
 
     def test_later_lines_from_both_machines_are_kept(self):
         self.both()
-        self.write("a", "w.later.md", "- one\n")
+        self.write("a", "repo3.later.md", "- one\n")
         self.run_on("a", "sync")
         self.run_on("b", "sync")
-        self.write("a", "w.later.md", "- one\n- from a\n")
-        self.write("b", "w.later.md", "- one\n- from b\n")
+        self.write("a", "repo3.later.md", "- one\n- from a\n")
+        self.write("b", "repo3.later.md", "- one\n- from b\n")
         self.run_on("a", "sync")
         self.assertEqual(self.run_on("b", "sync").returncode, 0)
-        self.assertEqual(set((self.root("b") / "acme/w.later.md").read_text().splitlines()),
+        self.assertEqual(set((self.root("b") / "org/repo3.later.md").read_text().splitlines()),
                          {"- one", "- from a", "- from b"})
 
     def memory(self, pc, folder="-w"):
@@ -448,7 +448,7 @@ class HandoffSyncTest(unittest.TestCase):
         self.hook("a")
         self.assertTrue(mem.is_symlink())
         self.assertEqual((mem / "fact.md").read_text(), "fact\n")
-        self.assertEqual((self.root("a") / "memory/acme/w/fact.md").read_text(), "fact\n")
+        self.assertEqual((self.root("a") / "memory/org/repo3/fact.md").read_text(), "fact\n")
         self.hook("b")   # a session starting in the same repo on the other machine
         self.assertEqual((self.memory("b") / "fact.md").read_text(), "fact\n")
         # A memory written later, through the link, travels with the next sync.
@@ -483,12 +483,12 @@ class HandoffSyncTest(unittest.TestCase):
         self.hook("a")
         self.run_on("a", "sync")
         out = self.hook("b")
-        store = self.root("b") / "memory/acme/w"
+        store = self.root("b") / "memory/org/repo3"
         self.assertEqual((store / "fact.md").read_text(), "from a\n")
         mine = [p for p in store.iterdir() if p.name.startswith("fact.") and p.name != "fact.md"]
         self.assertEqual([p.read_text() for p in mine], ["from b\n"])
         self.assertEqual((store / "MEMORY.md").read_text(), "- [Fact](fact.md) — a\n- [Fact](fact.md) — b\n")
-        self.assertIn("acme/w/fact.md", out["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("org/repo3/fact.md", out["hookSpecificOutput"]["additionalContext"])
         self.assertIn("1 memory file(s) to merge", out["systemMessage"])
 
     def test_index_lines_added_on_both_machines_are_kept(self):
@@ -512,11 +512,11 @@ class HandoffSyncTest(unittest.TestCase):
         self.both()
         self.run_on("a", "save", stdin=self.GOOD)
         self.run_on("b", "sync")
-        self.write("a", "w.md", self.GOOD.replace("ship it", "from a"))
-        self.write("b", "w.md", self.GOOD.replace("ship it", "from b"))
+        self.write("a", "repo3.md", self.GOOD.replace("ship it", "from a"))
+        self.write("b", "repo3.md", self.GOOD.replace("ship it", "from b"))
         self.run_on("a", "sync")
-        self.assertIn("conflict: acme/w.md", self.run_on("b", "sync").stderr)
-        self.assertIn("from b", (self.root("b") / "acme/w.md").read_text())
+        self.assertIn("conflict: org/repo3.md", self.run_on("b", "sync").stderr)
+        self.assertIn("from b", (self.root("b") / "org/repo3.md").read_text())
         self.assertIn("conflict", self.hook("b")["systemMessage"])
 
     def test_a_file_written_during_sync_is_not_a_conflict(self):
@@ -524,17 +524,17 @@ class HandoffSyncTest(unittest.TestCase):
         self.both()
         self.run_on("a", "save", stdin=self.GOOD)
         self.run_on("b", "sync")
-        self.write("a", "w.md", self.GOOD.replace("ship it", "from a"))
+        self.write("a", "repo3.md", self.GOOD.replace("ship it", "from a"))
         self.run_on("a", "sync")
         digest = self.write("b", "d.md", "old\n")
         self.run_on("b", "sync")
         hook = self.root("b") / ".git" / "hooks" / "post-commit"
         hook.write_text(f"#!/bin/sh\necho new > {digest}\n")
         hook.chmod(0o755)
-        self.write("b", "x.md", self.GOOD)
+        self.write("b", "repo2.md", self.GOOD)
         r = self.run_on("b", "sync")
         self.assertEqual((r.returncode, r.stderr), (0, ""))
-        self.assertIn("from a", (self.root("b") / "acme/w.md").read_text())
+        self.assertIn("from a", (self.root("b") / "org/repo3.md").read_text())
         self.assertEqual(digest.read_text(), "new\n")
 
     def test_offline_still_saves_and_pushes_later(self):
@@ -844,7 +844,7 @@ class LocalCiPruneTest(unittest.TestCase):
         fake.mkdir()
         (fake / "gh").write_text(f"""#!/bin/sh
 case "$*" in
-	"repo view"*) echo acme/widget main ;;
+	"repo view"*) echo org/repo main ;;
 	*"--state merged"*) cat {self.merged} ;;
 	*"--state open"*) cat {self.open} ;;
 esac
@@ -918,7 +918,7 @@ class LocalCiAutopilotTest(unittest.TestCase):
         self.statuses, self.ran = self.tmp / "statuses", self.tmp / "ran"
         (fake / "gh").write_text(f"""#!/bin/sh
 case "$*" in
-	"repo view"*) echo acme/widget ;;
+	"repo view"*) echo org/repo ;;
 	"api -X POST"*) echo "$*" >>{self.statuses} ;;
 esac
 """)
@@ -992,8 +992,8 @@ class LocalCiRetryTest(unittest.TestCase):
         self.out.mkdir()
         (fake / "gh").write_text(f"""#!/bin/sh
 case "$*" in
-	"repo view --json nameWithOwner,"*) echo acme/widget main ;;
-	"repo view"*) echo acme/widget ;;
+	"repo view --json nameWithOwner,"*) echo org/repo main ;;
+	"repo view"*) echo org/repo ;;
 	"api -X POST"*) echo "$*" >>{self.statuses} ;;
 	"api repos/"*) cat {self.tmp / "posted"} ;;
 esac
@@ -1050,7 +1050,7 @@ esac
 
     def log_lines(self):
         sha = self.git("rev-parse", "HEAD").strip()
-        return (self.tmp / ".cache" / "local-ci" / "acme" / "widget" / f"{sha}.log").read_text().splitlines()
+        return (self.tmp / ".cache" / "local-ci" / "org" / "repo" / f"{sha}.log").read_text().splitlines()
 
     def test_a_foreground_log_ends_with_the_result_line(self):
         self.local_ci(0)
@@ -1063,7 +1063,7 @@ esac
     def test_a_background_log_has_the_result_line_once(self):
         # As `local-ci push` starts it: output appended to the log by systemd.
         sha = self.git("rev-parse", "HEAD").strip()
-        log = self.tmp / ".cache" / "local-ci" / "acme" / "widget" / f"{sha}.log"
+        log = self.tmp / ".cache" / "local-ci" / "org" / "repo" / f"{sha}.log"
         log.parent.mkdir(parents=True)
         with open(log, "a") as f:
             subprocess.run([LOCAL_CI], cwd=self.repo, stdout=f, stderr=f,

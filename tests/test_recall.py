@@ -17,11 +17,11 @@ class RecallTest(unittest.TestCase):
         self.home = Path(tempfile.mkdtemp())
         self.env = {**os.environ, **GIT, "HOME": str(self.home)}
         (self.home / ".claude" / "handoffs" / ".git").mkdir(parents=True)   # sync set up
-        self.repo = self.home / "organizations" / "acme" / "widget"
+        self.repo = self.home / "organizations" / "org" / "repo"
         self.repo.mkdir(parents=True)
         g = ["git", "-C", self.repo]
         subprocess.run([*g, "init", "-q"], check=True)
-        subprocess.run([*g, "remote", "add", "origin", "https://github.com/acme/widget"], check=True)
+        subprocess.run([*g, "remote", "add", "origin", "https://github.com/org/repo"], check=True)
         subprocess.run([*g, "commit", "-q", "--allow-empty", "-m", "Switch the cache to sqlite"],
                        check=True, env=self.env)
         (self.repo / "docs").mkdir()
@@ -52,20 +52,20 @@ class RecallTest(unittest.TestCase):
         self.transcript(self.repo, [
             ("user", "Why is the cache slow? my token=ghp_abcdefghijklmnopqrstuvwxyz0123 btw"),
             ("assistant", [{"type": "tool_use", "name": "Edit", "input": {"file_path": "/w/cache.py"}}]),
-            ("user", [{"type": "tool_result", "content": "Opened https://github.com/acme/widget/pull/7"}]),
+            ("user", [{"type": "tool_result", "content": "Opened https://github.com/org/repo/pull/7"}]),
             ("user", "<bash-stdout>noise</bash-stdout>"),
             ("assistant", [{"type": "text", "text": "Moved it to sqlite."}]),
         ])
         self.recall("index")
         [d] = self.digests()
-        self.assertEqual(d.relative_to(d.parents[2]).as_posix(), "acme/widget/2026-11-21-abcdef12-0000-0000-0000-000000000000.md")
+        self.assertEqual(d.relative_to(d.parents[2]).as_posix(), "org/repo/2026-11-21-abcdef12-0000-0000-0000-000000000000.md")
         text = d.read_text()
         self.assertIn("> Why is the cache slow? my token=[redacted] btw", text)
         self.assertNotIn("ghp_", text)
         self.assertNotIn("noise", text)
         self.assertIn("= Moved it to sqlite.", text)
         self.assertIn("edited /w/cache.py", text)
-        self.assertIn("pr https://github.com/acme/widget/pull/7", text)
+        self.assertIn("pr https://github.com/org/repo/pull/7", text)
         self.assertIn("branch feat/cache", text)
 
     def test_index_skips_unchanged_transcripts_and_sessions_outside_home(self):
@@ -91,7 +91,7 @@ class RecallTest(unittest.TestCase):
         self.assertIn("Switch the cache to sqlite", out)
         self.assertIn("sqlite over redis", out)
         self.assertEqual(kinds[-1], "decision")   # 2026-11-20, the oldest
-        self.assertIn("nothing found", self.recall("search", "sqlite", "--repo", "acme/other").stdout)
+        self.assertIn("nothing found", self.recall("search", "sqlite", "--repo", "org/other").stdout)
         self.assertNotIn("decision", self.recall("search", "sqlite", "--since", "2026-11-21").stdout)
 
     def test_show_prints_a_digest_by_its_id(self):
@@ -159,7 +159,7 @@ class RecallTest(unittest.TestCase):
         self.write_session("cccccccc-3", "2026-11-24T10:00:00Z", [
             self.reply("c", "claude-sonnet-5-5", "2026-11-24T10:00:00Z", entry="sdk-cli", input_tokens=0, output_tokens=300_000)])
         self.recall("index")
-        old = self.home / ".claude" / "handoffs" / "sessions" / "acme" / "widget" / "2026-11-01-dddddddd.md"
+        old = self.home / ".claude" / "handoffs" / "sessions" / "org" / "repo" / "2026-11-01-dddddddd.md"
         old.write_text("session dddddddd\n> before usage was recorded\n")
         self.assertEqual(self.recall("usage").stdout,
                          "week        sessions  headless  turns  tokens   cost  median: tokens  peak   cost\n"
@@ -169,7 +169,7 @@ class RecallTest(unittest.TestCase):
                          "\n(1 digest(s) from before recall recorded usage left out)\n"
                          "(cost at API prices; tokens count cache reads, so cost is the number to compare)\n")
         out = self.recall("usage", "--sessions", "--since", "2026-11-24").stdout
-        self.assertIn("2026-11-24  cccccccc  acme/widget  headless      2      1    300k     0  $3.00", out)
+        self.assertIn("2026-11-24  cccccccc  org/repo  headless      2      1    300k     0  $3.00", out)
         self.assertNotIn("bbbbbbbb", out)
         self.assertTrue(self.recall("usage", "--by", "month").stdout.startswith("month"))
         self.assertNotEqual(self.recall("usage", "--by", "year").returncode, 0)

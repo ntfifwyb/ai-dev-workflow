@@ -3,7 +3,7 @@ title: Shared shopping list
 status: ready
 created: 2026-10-26
 updated: 2026-10-26
-owner: acme
+owner: org
 repo:
 tags: [household, mobile, offline]
 stack: [pwa, typescript]
@@ -66,7 +66,7 @@ times a week, for a few minutes at a time.
 ## Decided
 
 - PWA, not native apps: one codebase and no store review.
-- Repo: `acme/shared-shopping-list`, private.
+- Repo: `org/shared-shopping-list`, private.
 
 ## Open questions
 

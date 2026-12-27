@@ -2,7 +2,7 @@
 """statusline: the Claude Code status line; reads the session's JSON on stdin (https://code.claude.com/docs/en/statusline).
 One line, cut to the terminal's width by dropping the least important parts:
 
-  Opus 5.5 medium · toolbox main · 84k/150k · 5h 63% · week 22%
+  Opus 5.5 medium · repo main · 84k/150k · 5h 63% · week 22%
 
 Context is measured in tokens, not percent of the window: every turn re-reads all of it, so
 cost follows tokens carried. Yellow at 100k, red at 150k (hand off and /clear). A plan limit

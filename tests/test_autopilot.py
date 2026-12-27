@@ -399,15 +399,15 @@ class ViewTest(unittest.TestCase):
         st = {"pid": 1, "started": t0, "ended": None, "waiting_until": None, "stopping": None, "stopped": None,
               "limits": {"five_hour": {"utilization": 0.29}, "seven_day": {"utilization": 0.47}},
               "repos": [
-                  {"key": "acme/done", "result": "done: nothing left", "next": None, "sessions": [
+                  {"key": "org/done", "result": "done: nothing left", "next": None, "sessions": [
                       {"n": 1, "started": t0, "ended": t0 + 600, "cost": 1.5, "result": "next", "doing": None},
                       {"n": 2, "started": t0 + 600, "ended": t0 + 900, "cost": 0.5, "result": "done: nothing left",
                        "doing": None}]},
-                  {"key": "acme/decoder", "result": None, "next": None, "sessions": [
+                  {"key": "org/repo", "result": None, "next": None, "sessions": [
                       {"n": 1, "started": t0 + 900, "ended": t0 + 3177, "cost": 2.96, "result": "next", "doing": None},
                       {"n": 2, "started": NOW - 1264, "ended": None, "cost": None, "result": None,
                        "doing": "Run local CI on the PR head"}]},
-                  {"key": "acme/later", "result": None, "next": None, "sessions": []}]}
+                  {"key": "org/later", "result": None, "next": None, "sessions": []}]}
         st.update(kw)
         return st
 
@@ -422,8 +422,8 @@ class ViewTest(unittest.TestCase):
         self.assertIsNone(recovery.crashed({"started": NOW, "ended": NOW + 5}))
         self.assertEqual(recovery.crashed({"started": NOW, "ended": None, "beat": NOW + 600}),
                          f"the run started {common.clock(NOW)} ended without stopping (last heartbeat {common.clock(NOW + 600)})")
-        out = screen.render(self.status(recovered=["the run started x ended without stopping", "acme/x: git fsck ok"]), NOW)
-        self.assertIn("recovered: acme/x: git fsck ok", out)
+        out = screen.render(self.status(recovered=["the run started x ended without stopping", "org/repo2: git fsck ok"]), NOW)
+        self.assertIn("recovered: org/repo2: git fsck ok", out)
 
     def test_leftover_worktrees_are_all_but_the_main_one(self):
         porcelain = ("worktree /r\nHEAD abc\nbranch refs/heads/main\n\n"
@@ -443,11 +443,11 @@ class ViewTest(unittest.TestCase):
             "autopilot  running 1h12m  $4.96",
             "plan  5h 29%  week 47%",
             "",
-            "acme/done  2 sessions  15m00s  $2.00  done: nothing left",
-            "acme/decoder",
+            "org/done  2 sessions  15m00s  $2.00  done: nothing left",
+            "org/repo",
             "   1  37m57s  $2.96  next",
             "   2  21m04s         Run local CI on the PR head",
-            "acme/later  queued",
+            "org/later  queued",
             "",
             "a pick  q leave"])
 
@@ -463,9 +463,9 @@ class ViewTest(unittest.TestCase):
         self.assertTrue(all(len(l) <= 29 for l in screen.render(self.status(), NOW, width=30)))
 
     def test_the_running_job_and_the_queue(self):
-        out = screen.render(self.status(job={"id": "2026-11-26-001-bench", "key": "acme/decoder", "started": NOW - 75},
+        out = screen.render(self.status(job={"id": "2026-11-26-001-bench", "key": "org/repo", "started": NOW - 75},
                                     jobs_pending=2), NOW)
-        self.assertEqual(out[2], "job 2026-11-26-001-bench  acme/decoder  1m15s")
+        self.assertEqual(out[2], "job 2026-11-26-001-bench  org/repo  1m15s")
         self.assertEqual(out[-4:-2], ["", "2 jobs pending"])
         out = screen.render(self.status(jobs_pending=1, waiting_build="cargo"), NOW)
         self.assertEqual(out[2], "waiting for a build to end (cargo): the next job is a timing job")
@@ -477,13 +477,13 @@ class ViewTest(unittest.TestCase):
     def test_unpicked_repo_and_last_stop(self):
         st = self.status()
         st["repos"][0]["picked"] = False
-        self.assertEqual(screen.render(st, NOW)[3], "acme/done  2 sessions  15m00s  $2.00  done: nothing left  (unpicked)")
+        self.assertEqual(screen.render(st, NOW)[3], "org/done  2 sessions  15m00s  $2.00  done: nothing left  (unpicked)")
         self.assertEqual(screen.idle_lines([], stopped="machine-guard: low disk")[:2],
                          ["autopilot  not running", "stopped: machine-guard: low disk"])
 
     def test_idle_screen(self):
-        self.assertEqual(screen.idle_lines([("acme/decoder", "ready"), ("acme/x", "blocked: which size?")]), [
-            "autopilot  not running", "", "acme/decoder  ready", "acme/x  blocked: which size?", "",
+        self.assertEqual(screen.idle_lines([("org/repo", "ready"), ("org/repo2", "blocked: which size?")]), [
+            "autopilot  not running", "", "org/repo  ready", "org/repo2  blocked: which size?", "",
             "a pick  s start  q quit"])
         self.assertEqual(screen.idle_lines([]), [
             "autopilot  not running", "", "no repos picked (a to pick)", "", "a pick  q quit"])
@@ -516,10 +516,10 @@ class ViewTest(unittest.TestCase):
         st["repos"][1]["sessions"] = [{"n": i, "started": NOW - 60 * (10 - i), "ended": NOW - 60 * (9 - i),
                                        "cost": 1.0, "result": "next", "doing": None} for i in range(1, 10)]
         out = screen.render(st, NOW)
-        i = out.index("acme/decoder")
+        i = out.index("org/repo")
         self.assertEqual(out[i + 1], "  +3 earlier  3m00s  $3.00")
         self.assertEqual(out[i + 2][:4], "   4")
-        self.assertEqual(out[i + 8], "acme/later  queued")
+        self.assertEqual(out[i + 8], "org/later  queued")
 
     def test_plan_resets_show_their_time(self):
         st = self.status(limits={"five_hour": {"utilization": 0.29, "resetsAt": NOW + 3600},
@@ -554,15 +554,15 @@ class ViewTest(unittest.TestCase):
         self.assertIsNone(notify.default_tip("refs/heads/main aaa"))
 
     def test_the_full_screen(self):
-        extra = {"tasks": {"acme/decoder": {"goal": "Faster decoder", "later": 2, "pr": "#12", "branch": "feat/x"},
-                           "acme/later": {"goal": "Docs", "later": 0, "pr": None, "branch": "fix/y"},
-                           "acme/done": {"goal": None, "later": 0, "pr": None, "branch": "main"}},
-                 "pending": [("2026-11-26-004-bench", "acme/decoder")],
-                 "finished": [("2026-11-26-003-local-ci-ab12cd3", "acme/later", "done", "exit 0, 40 s")],
+        extra = {"tasks": {"org/repo": {"goal": "Faster build", "later": 2, "pr": "#12", "branch": "feat/x"},
+                           "org/later": {"goal": "Docs", "later": 0, "pr": None, "branch": "fix/y"},
+                           "org/done": {"goal": None, "later": 0, "pr": None, "branch": "main"}},
+                 "pending": [("2026-11-26-004-bench", "org/repo")],
+                 "finished": [("2026-11-26-003-local-ci-ab12cd3", "org/later", "done", "exit 0, 40 s")],
                  "today": {"sessions": 3, "cost": 6.1, "merged": 1, "jobs": 1, "failed": 0},
                  "machine": {"load": 0.5}}
-        st = self.status(jobs_pending=1, events=[[NOW - 120, "acme/done: done: nothing left"],
-                                                 [NOW - 60, "acme/decoder: merged PR #11"]])
+        st = self.status(jobs_pending=1, events=[[NOW - 120, "org/done: done: nothing left"],
+                                                 [NOW - 60, "org/repo: merged PR #11"]])
         hm = lambda t: time.strftime("%H:%M", time.localtime(t))
         self.assertEqual(screen.render(st, NOW, extra=extra), [
             "autopilot  running 1h12m  $4.96",
@@ -570,47 +570,47 @@ class ViewTest(unittest.TestCase):
             "today  3 sessions  $6.10  1 PR merged  1 job",
             "machine  load 0.50",
             "",
-            "acme/done  2 sessions  15m00s  $2.00  done: nothing left",
-            "acme/decoder",
-            "  task: Faster decoder  ·  +2 later  ·  PR #12",
+            "org/done  2 sessions  15m00s  $2.00  done: nothing left",
+            "org/repo",
+            "  task: Faster build  ·  +2 later  ·  PR #12",
             "   1  37m57s  $2.96  next",
             "   2  21m04s         Run local CI on the PR head",
-            "acme/later  queued",
+            "org/later  queued",
             "  task: Docs  ·  on fix/y",
             "",
             "1 job pending",
-            "  2026-11-26-004-bench  acme/decoder",
+            "  2026-11-26-004-bench  org/repo",
             "jobs finished",
-            "  2026-11-26-003-local-ci-ab12cd3  acme/later  done, exit 0, 40 s",
+            "  2026-11-26-003-local-ci-ab12cd3  org/later  done, exit 0, 40 s",
             "",
             "recent",
-            f"  {hm(NOW - 60)}  acme/decoder: merged PR #11",
-            f"  {hm(NOW - 120)}  acme/done: done: nothing left",
+            f"  {hm(NOW - 60)}  org/repo: merged PR #11",
+            f"  {hm(NOW - 120)}  org/done: done: nothing left",
             "",
             "a pick  q leave"])
         short = screen.render(st, NOW, extra=extra, height=16)   # the job list and events give way
         self.assertEqual(len(short), 16)
         self.assertEqual(short[-4:], ["", "1 job pending", "", "a pick  q leave"])
-        idle = screen.idle_lines([("acme/decoder", "ready")], pending=1, extra=extra)
+        idle = screen.idle_lines([("org/repo", "ready")], pending=1, extra=extra)
         self.assertEqual(idle[:6], ["autopilot  not running", "today  3 sessions  $6.10  1 PR merged  1 job",
-                                    "machine  load 0.50", "", "acme/decoder  ready",
-                                    "  task: Faster decoder  ·  +2 later  ·  PR #12"])
-        self.assertIn("  2026-11-26-004-bench  acme/decoder", idle)
+                                    "machine  load 0.50", "", "org/repo  ready",
+                                    "  task: Faster build  ·  +2 later  ·  PR #12"])
+        self.assertIn("  2026-11-26-004-bench  org/repo", idle)
 
     def test_repo_task_reads_the_handoff_files(self):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root)
         repo = root / "r"
         subprocess.run(["git", "init", "-q", "-b", "feat/z", str(repo)], check=True)
-        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "git@github.com:acme/r.git"], check=True)
-        (root / "h" / "acme").mkdir(parents=True)
-        (root / "h" / "acme" / "r.md").write_text("Project: r\nGoal: Ship the thing\n")
-        (root / "h" / "acme" / "r.later.md").write_text("- one\n- [needs owner] two\n- three\n")
-        (root / "h" / "acme" / "r.night.md").write_text("- PR #12 (feat/z): job 2026-11-26-001-local-ci-abc; passed → merge\n")
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "git@github.com:org/repo.git"], check=True)
+        (root / "h" / "org").mkdir(parents=True)
+        (root / "h" / "org" / "repo.md").write_text("Project: r\nGoal: Ship the thing\n")
+        (root / "h" / "org" / "repo.later.md").write_text("- one\n- [needs owner] two\n- three\n")
+        (root / "h" / "org" / "repo.night.md").write_text("- PR #12 (feat/z): job 2026-11-26-001-local-ci-abc; passed → merge\n")
         saved, common.handoff.ROOT = common.handoff.ROOT, root / "h"
         self.addCleanup(setattr, common.handoff, "ROOT", saved)
         self.assertEqual(schedule.repo_task(str(repo)),
-                         ("acme/r", {"goal": "Ship the thing", "later": 2, "pr": "#12", "branch": "feat/z"}))
+                         ("org/repo", {"goal": "Ship the thing", "later": 2, "pr": "#12", "branch": "feat/z"}))
         long = {"goal": "A richer autopilot screen: it is the only screen open on this machine", "branch": "feat/z"}
         self.assertEqual(screen.task_line(long), "  task: A richer autopilot screen: it is the only screen…  ·  on feat/z")
 
@@ -624,8 +624,8 @@ class ViewTest(unittest.TestCase):
         self.assertNotIn("ctrl-c leave", out)
         self.assertEqual(out[-1], "q quit")
         text = notify.summary_text(st, NOW)
-        self.assertIn("- acme/decoder: 2 session(s), 59m01s, $3.00, interrupted. Next: step two\n", text)
-        self.assertNotIn("acme/later", text)
+        self.assertIn("- org/repo: 2 session(s), 59m01s, $3.00, interrupted. Next: step two\n", text)
+        self.assertNotIn("org/later", text)
         self.assertIn("Run stopped: stopped (autopilot stop)", text)
         self.assertNotIn("Logs", text)
 
@@ -1429,32 +1429,32 @@ class RunTest(unittest.TestCase):
             d.mkdir(parents=True)
             subprocess.run(["git", "init", "-q", d], check=True)
             subprocess.run(["git", "-C", d, "remote", "add", "origin", f"git@github.com:{key}.git"], check=True)
-        repo("acme/ready", "acme/ready")
-        repo("acme/later", "acme/later")
-        repo("acme/empty", "acme/empty")
-        repo("toolkit", "acme/toolkit")   # a repo at the top of organizations
-        repo("acme/none", "acme/none")
-        h = self.home / ".claude" / "handoffs" / "acme"
+        repo("org/ready", "org/ready")
+        repo("org/later", "org/later")
+        repo("org/empty", "org/empty")
+        repo("toolkit", "org/repo")   # a repo at the top of organizations
+        repo("org/none", "org/none")
+        h = self.home / ".claude" / "handoffs" / "org"
         h.mkdir(parents=True)
         (h / "ready.md").write_text(H1 + "Blocked: which size?\n")
         (h / "later.later.md").write_text("- one\n- [needs owner] two\n* drifted\n")
-        repo("acme/tagged", "acme/tagged")
+        repo("org/tagged", "org/tagged")
         (h / "tagged.later.md").write_text("- [needs the app running] shots\n")   # all tagged: not listed
         (h / "empty.later.md").write_text("")           # no tasks: not listed
-        (h / "toolkit.md").write_text(H1)
+        (h / "repo.md").write_text(H1)
         (h / "gone.md").write_text(H1)                   # no such repo: not listed
         (h / "none.night.md").write_text("- waits\n")   # waiting night tasks alone: not listed
-        repo("acme/night", "acme/night")
+        repo("org/night", "org/night")
         (h / "night.night.md").write_text("- read it (2026-11-16-001-bench)\n- later (2026-11-16-002-x)\n")
         (self.home / "ap/jobs/done/2026-11-16-001-bench").mkdir(parents=True)
         (self.home / "ap/jobs/done/2026-11-16-001-bench/job.json").write_text("{}")
         self.env["AUTOPILOT_ORGS"] = str(orgs)
         out = self.autopilot("list").stdout.splitlines()
         self.assertEqual(out, [
-            f"acme/later  2 later tasks, 1 needs you, 1 malformed line (handoff check)  ({orgs}/acme/later)",
-            f"acme/night  1 night task ready  ({orgs}/acme/night)",
-            f"acme/ready  blocked: which size?  ({orgs}/acme/ready)",
-            f"acme/toolkit  ready  ({orgs}/toolkit)",
+            f"org/later  2 later tasks, 1 needs you, 1 malformed line (handoff check)  ({orgs}/org/later)",
+            f"org/night  1 night task ready  ({orgs}/org/night)",
+            f"org/ready  blocked: which size?  ({orgs}/org/ready)",
+            f"org/repo  ready  ({orgs}/toolkit)",
             "run: not running"])
 
 
